@@ -1,0 +1,118 @@
+{
+  "scenario4": {
+    "scenarioId": 4,
+    "title": "Worker killed (SIGKILL) during bulk card creation & restarted",
+    "tier": "REQUIRED",
+    "seed": 4004,
+    "injectedFault": "SIGKILL cards-worker mid-batch, then restart",
+    "correlationIds": [
+      "corr-s4-kill"
+    ],
+    "observedState": {
+      "midIssued": 3,
+      "finalIssued": 8
+    },
+    "assertions": [
+      {
+        "name": "full_eligible_cardinality",
+        "passed": true,
+        "detail": "current=8, unique=8"
+      }
+    ],
+    "verdict": "PASS",
+    "durationMs": 9841,
+    "transcript": [
+      {
+        "at": "2026-12-18T13:44:38.045Z",
+        "event": "setup_start",
+        "detail": "Creating 8 eligible candidates"
+      },
+      {
+        "at": "2026-12-18T13:44:41.394Z",
+        "event": "worker_killed",
+        "detail": {
+          "worker": "cards-worker",
+          "pid": 27808,
+          "midCardStats": {
+            "ISSUED": 3,
+            "QUEUED": 5
+          }
+        }
+      },
+      {
+        "at": "2026-12-18T13:44:47.788Z",
+        "event": "worker_restarted",
+        "detail": {
+          "worker": "cards-worker"
+        }
+      },
+      {
+        "at": "2026-12-18T13:44:47.814Z",
+        "event": "recovery_verified",
+        "detail": {
+          "issuedCount": 8
+        }
+      }
+    ]
+  },
+  "scenario11": {
+    "scenarioId": 11,
+    "title": "Kill scoring-worker (SIGKILL) during rescoring and recover",
+    "tier": "BEST_ADDITIONAL",
+    "seed": 1111,
+    "injectedFault": "SIGKILL scoring-worker mid-rescoring run",
+    "correlationIds": [
+      "corr-s11-kill-score"
+    ],
+    "observedState": {
+      "midCompleted": 6,
+      "rescoreRun": {
+        "run_id": "RESCORE-PAPER-S1-K2-C3CC91",
+        "paper_id": "PAPER-S1",
+        "key_version": 2,
+        "total_jobs": 24,
+        "completed_jobs": 24,
+        "status": "COMPLETED",
+        "created_at": "2026-12-18T13:44:52.330Z",
+        "completed_at": "2026-12-18T13:44:58.048Z"
+      }
+    },
+    "assertions": [
+      {
+        "name": "killed_mid_rescoring",
+        "passed": true,
+        "detail": "midCompleted=6/24"
+      },
+      {
+        "name": "rescore_run_completed",
+        "passed": true,
+        "detail": "{\"run_id\":\"RESCORE-PAPER-S1-K2-C3CC91\",\"paper_id\":\"PAPER-S1\",\"key_version\":2,\"total_jobs\":24,\"completed_jobs\":24,\"status\":\"COMPLETED\",\"created_at\":\"2026-12-18T13:44:52.330Z\",\"completed_at\":\"2026-12-18T13:44:58.048Z\"}"
+      }
+    ],
+    "verdict": "PASS",
+    "durationMs": 8204,
+    "transcript": [
+      {
+        "at": "2026-12-18T13:44:53.572Z",
+        "event": "scoring_worker_killed",
+        "detail": {
+          "pid": 42612,
+          "midRescoreRun": {
+            "run_id": "RESCORE-PAPER-S1-K2-C3CC91",
+            "paper_id": "PAPER-S1",
+            "key_version": 2,
+            "total_jobs": 24,
+            "completed_jobs": 6,
+            "status": "RUNNING",
+            "created_at": "2026-12-18T13:44:52.330Z",
+            "completed_at": null
+          }
+        }
+      },
+      {
+        "at": "2026-12-18T13:44:57.791Z",
+        "event": "scoring_worker_restarted"
+      }
+    ]
+  }
+}

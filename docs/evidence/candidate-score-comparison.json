@@ -1,0 +1,128 @@
+{
+  "scenarioId": 10,
+  "title": "Revised answer key, rescoring across shifts, new normalisation & explanation",
+  "tier": "REQUIRED",
+  "seed": 1010,
+  "injectedFault": "Key revision (Q5 -> B, Q12 dropped) on Shift 1 after Revision 1",
+  "correlationIds": [
+    "corr-s10-norm"
+  ],
+  "observedState": {
+    "cand1View": {
+      "revisionNumber": 2,
+      "publishedAt": "2026-12-18T13:44:49.632Z",
+      "revisionReason": "Revision 2 key correction",
+      "candidateId": "CAND-S10-1",
+      "fullName": "CAND-S10-1",
+      "shiftId": "SHIFT-1",
+      "paperId": "PAPER-S1",
+      "rawUnits": 516,
+      "rawMarks": 129,
+      "wrongCount": 0,
+      "normalisedMarks": 131.49,
+      "rank": 1,
+      "priorRawMarks": 126.5,
+      "priorNormalisedMarks": 127.47,
+      "explanation": "Key updated for SHIFT-1 (PAPER-S1 v1 -> v2); changed/dropped question(s): 5, 12. Raw marks changed from 126.5 to 129. Normalised marks updated from 127.47 to 131.49 due to recomputed shift statistics across all shifts.",
+      "affectedQuestions": [
+        5,
+        12
+      ],
+      "selectedPostId": "POST-REV-01",
+      "selectedDepartmentId": "DEPT-REV",
+      "selectionToken": "SEL-3EF7DEF105328BE3",
+      "timeline": [
+        {
+          "revisionNumber": 2,
+          "rawMarks": 129,
+          "normalisedMarks": 131.49,
+          "rank": 1,
+          "explanation": "Key updated for SHIFT-1 (PAPER-S1 v1 -> v2); changed/dropped question(s): 5, 12. Raw marks changed from 126.5 to 129. Normalised marks updated from 127.47 to 131.49 due to recomputed shift statistics across all shifts.",
+          "affectedQuestions": [
+            5,
+            12
+          ]
+        },
+        {
+          "revisionNumber": 1,
+          "rawMarks": 126.5,
+          "normalisedMarks": 127.47,
+          "rank": 5,
+          "explanation": "Initial published score under Revision 1.",
+          "affectedQuestions": []
+        }
+      ]
+    },
+    "overallMean": 129.75,
+    "overallStd": 1.7380544678845176
+  },
+  "assertions": [
+    {
+      "name": "indep_raw_CAND-S10-1",
+      "passed": true,
+      "detail": "got=516, exp=516"
+    },
+    {
+      "name": "indep_norm_CAND-S10-1",
+      "passed": true,
+      "detail": "got=131.49, exp=131.49"
+    },
+    {
+      "name": "indep_raw_CAND-S10-2",
+      "passed": true,
+      "detail": "got=513, exp=513"
+    },
+    {
+      "name": "indep_norm_CAND-S10-2",
+      "passed": true,
+      "detail": "got=128.01, exp=128.01"
+    },
+    {
+      "name": "indep_raw_CAND-S10-3",
+      "passed": true,
+      "detail": "got=531, exp=531"
+    },
+    {
+      "name": "indep_norm_CAND-S10-3",
+      "passed": true,
+      "detail": "got=131.49, exp=131.49"
+    },
+    {
+      "name": "indep_raw_CAND-S10-4",
+      "passed": true,
+      "detail": "got=525, exp=525"
+    },
+    {
+      "name": "indep_norm_CAND-S10-4",
+      "passed": true,
+      "detail": "got=128.01, exp=128.01"
+    },
+    {
+      "name": "indep_raw_CAND-S10-5",
+      "passed": true,
+      "detail": "got=511, exp=511"
+    },
+    {
+      "name": "indep_norm_CAND-S10-5",
+      "passed": true,
+      "detail": "got=128.01, exp=128.01"
+    },
+    {
+      "name": "indep_raw_CAND-S10-6",
+      "passed": true,
+      "detail": "got=518, exp=518"
+    },
+    {
+      "name": "indep_norm_CAND-S10-6",
+      "passed": true,
+      "detail": "got=131.49, exp=131.49"
+    },
+    {
+      "name": "candidate_explanation_present",
+      "passed": true,
+      "detail": "{\"revisionNumber\":2,\"publishedAt\":\"2026-12-18T13:44:49.632Z\",\"revisionReason\":\"Revision 2 key correction\",\"candidateId\":\"CAND-S10-1\",\"fullName\":\"CAND-S10-1\",\"shiftId\":\"SHIFT-1\",\"paperId\":\"PAPER-S1\",\"rawUnits\":516,\"rawMarks\":129,\"wrongCount\":0,\"normalisedMarks\":131.49,\"rank\":1,\"priorRawMarks\":126.5,\"priorNormalisedMarks\":127.47,\"explanation\":\"Key updated for SHIFT-1 (PAPER-S1 v1 -> v2); changed/dropped question(s): 5, 12. Raw marks changed from 126.5 to 129. Normalised marks updated from 127.47 to 131.49 due to recomputed shift statistics across all shifts.\",\"affectedQuestions\":[5,12],\"selectedPostId\":\"POST-REV-01\",\"selectedDepartmentId\":\"DEPT-REV\",\"selectionToken\":\"SEL-3EF7DEF105328BE3\",\"timeline\":[{\"revisionNumber\":2,\"rawMarks\":129,\"normalisedMarks\":131.49,\"rank\":1,\"explanation\":\"Key updated for SHIFT-1 (PAPER-S1 v1 -> v2); changed/dropped question(s): 5, 12. Raw marks changed from 126.5 to 129. Normalised marks updated from 127.47 to 131.49 due to recomputed shift statistics across all shifts.\",\"affectedQuestions\":[5,12]},{\"revisionNumber\":1,\"rawMarks\":126.5,\"normalisedMarks\":127.47,\"rank\":5,\"explanation\":\"Initial published score under Revision 1.\",\"affectedQuestions\":[]}]}"
+    }
+  ],
+  "verdict": "PASS",
+  "durationMs": 2198
+}

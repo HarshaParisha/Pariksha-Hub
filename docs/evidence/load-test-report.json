@@ -1,0 +1,39 @@
+{
+  "measuredAt": "2026-12-18T13:45:38.587Z",
+  "hardware": {
+    "platform": "win32",
+    "arch": "x64",
+    "cpuModel": "12th Gen Intel(R) Core(TM) i5-1235U",
+    "cpuCores": 12,
+    "totalMemoryGb": 15.7,
+    "nodeVersion": "v26.5.0"
+  },
+  "datasetSizeCandidates": 30,
+  "phases": [
+    {
+      "phase": "COLD_CACHE",
+      "concurrency": 16,
+      "durationSeconds": 4.12,
+      "totalRequests": 630,
+      "successCount": 630,
+      "errorCount": 0,
+      "rps": 153,
+      "p50Ms": 83.8,
+      "p95Ms": 211.55,
+      "p99Ms": 438.84
+    },
+    {
+      "phase": "WARM_CACHE",
+      "concurrency": 32,
+      "durationSeconds": 6.08,
+      "totalRequests": 1259,
+      "successCount": 1259,
+      "errorCount": 0,
+      "rps": 207.1,
+      "p50Ms": 151.85,
+      "p95Ms": 181.25,
+      "p99Ms": 285.94
+    }
+  ],
+  "bottleneckNote": "Single-node results-reader HTTP process and local-infra HTTP cache roundtrip dominate tail latency at higher concurrency; scaling results-reader replicas behind a load balancer with local Redis reduces this directly."
+}

@@ -1,0 +1,388 @@
+openapi: 3.1.0
+info:
+  title: ParikshaHub Examination Administration API
+  version: 1.0.0
+  description: >
+    REST interfaces across Admissions & Payments (4001), Allocation & Cards (4002),
+    Scans, Scoring & Publication (4003), and Read-Only Results Reader (4004).
+servers:
+  - url: http://localhost:5173
+    description: Vite unified proxy (or individual service ports 4001-4004)
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: HMAC-Token
+  schemas:
+    ApiError:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }
+            correlationId: { type: string }
+            details: {}
+paths:
+  /api/auth/demo-accounts:
+    get:
+      summary: List local demo fixture accounts for all portal roles
+      responses:
+        '200': { description: Demo account list }
+  /api/auth/login:
+    post:
+      summary: Issue signed session token for a local fixture account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userId]
+              properties:
+                userId: { type: string }
+      responses:
+        '200': { description: Token and session payload }
+        '401': { description: Unknown fixture account }
+  /api/applications:
+    get:
+      summary: List applications (Staff CONTROLLER / HELPDESK / PUBLISHER)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Application summaries }
+        '403': { description: Forbidden for role }
+    post:
+      summary: Create or update candidate application and 3 ordered district preferences
+      security: [{ BearerAuth: [] }]
+      responses:
+        '201': { description: Saved application }
+        '400': { description: Validation error }
+  /api/applications/{candidateId}:
+    get:
+      summary: Get application, payment state and waiver (scoped by candidate ownership)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: candidateId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Application details (Helpdesk receives status summary only) }
+        '403': { description: Forbidden scope }
+  /api/applications/{candidateId}/photo:
+    post:
+      summary: Upload or update candidate photo version (triggers urgent card reissue if allocated)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: candidateId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Photo stored with version and SHA-256 }
+    get:
+      summary: Retrieve candidate photo (blocked for Helpdesk and other candidates)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: candidateId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Image bytes }
+        '403': { description: Forbidden }
+  /api/applications/{candidateId}/waiver:
+    post:
+      summary: Grant verified full fee waiver (Controller only; mutually exclusive with payment)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: candidateId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Waiver recorded }
+        '409': { description: Active or captured payment exists }
+  /api/applications/{candidateId}/pay:
+    post:
+      summary: Initiate ₹500 fee payment using server-side purpose & idempotency key
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: candidateId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Payment captured }
+        '202': { description: Provider timed out; status PENDING (retry blocked) }
+        '409': { description: Unresolved pending/under-review or already captured }
+  /api/payments/{purposeRef}/reconcile:
+    post:
+      summary: Reconcile unresolved payment against gateway status without initiating another debit
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: purposeRef
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Reconciled or placed UNDER_REVIEW on contradictory evidence }
+  /api/payments/webhook:
+    post:
+      summary: HMAC-signed payment gateway callback receiver (deduplicated)
+      responses:
+        '200': { description: Callback processed or deduplicated }
+        '401': { description: Invalid signature }
+  /api/objections:
+    get:
+      summary: List own objections (Candidate) or all objections (Expert / Controller)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Objections list }
+    post:
+      summary: Submit ₹100 objection snapping provisional key version & closing time
+      security: [{ BearerAuth: [] }]
+      responses:
+        '201': { description: Objection recorded }
+        '409': { description: Closing time passed }
+  /api/objections/{objectionId}/adjudicate:
+    post:
+      summary: Adjudicate objection as UPHELD or REJECTED with reason (Expert)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: objectionId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Adjudication saved }
+  /api/objections/{objectionId}/refund:
+    post:
+      summary: Trigger separate auditable idempotent ₹100 refund for upheld objection
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: objectionId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Refunded or idempotent replay }
+        '409': { description: Not upheld or exceeds capture }
+  /api/allocation/centres:
+    post:
+      summary: Register centres and shift seat inventory (Controller)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '201': { description: Centres and seats created }
+  /api/allocation/freeze-snapshot:
+    post:
+      summary: Freeze immutable allocation input snapshot (Controller)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '201': { description: Frozen snapshot ID and input digest }
+  /api/allocation/run:
+    post:
+      summary: Run deterministic capacity-safe seat allocation (Controller)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Assignment digest, assigned count and exceptions }
+  /api/allocation/centres/{centreId}/preview-cancel:
+    post:
+      summary: Preview impact of centre cancellation on affected candidates (Controller)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: centreId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Impact summary }
+  /api/allocation/centres/{centreId}/cancel:
+    post:
+      summary: Cancel centre with reason and trigger targeted urgent card reissues (Controller)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: centreId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Cancellation summary }
+  /api/allocation/cards/authorise:
+    post:
+      summary: Authorise admit card PDF generation jobs (Controller)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '202': { description: Jobs queued }
+  /api/cards/{candidateId}:
+    get:
+      summary: Inspect candidate seat and admit card preparation/ready status
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: candidateId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Card & allocation status }
+  /api/cards/{candidateId}/download:
+    get:
+      summary: Download issued admit card PDF behind ownership check
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: candidateId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: PDF binary }
+        '202': { description: Card generation still in progress }
+        '403': { description: Forbidden }
+  /api/public/verify/{qrToken}:
+    get:
+      summary: Public opaque QR check (returns validity without personal details)
+      parameters:
+        - name: qrToken
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: CURRENT, SUPERSEDED or UNKNOWN status }
+  /api/scans/batches:
+    post:
+      summary: Register or resume a hub-scoped scan batch
+      security: [{ BearerAuth: [] }]
+      responses:
+        '201': { description: Batch created }
+        '200': { description: Resumed with confirmed part indices }
+        '409': { description: Conflicting digest quarantined }
+  /api/scans/batches/{batchId}/status:
+    get:
+      summary: Query server-confirmed parts and byte totals for resumable upload
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: batchId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Confirmed parts }
+  /api/scans/batches/{batchId}/parts/{partIndex}:
+    put:
+      summary: Upload chunked scan batch part with SHA-256 verification
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: batchId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: partIndex
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200': { description: Part acknowledged }
+  /api/scans/batches/{batchId}/commit:
+    post:
+      summary: Enqueue scan batch verification and intake onto scans.intake queue
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: batchId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '202': { description: Queued with runId }
+  /api/reviews/{reviewId}/resolve:
+    post:
+      summary: Resolve quarantined/unreadable sheet keeping original image intact (Reviewer)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: reviewId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Review resolved }
+  /api/attendance:
+    post:
+      summary: Record versioned attendance update (ABSENT withholds sheet scoring)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Attendance recorded or stale ignored }
+  /api/keys:
+    post:
+      summary: Publish provisional or final 150-question key version and enqueue rescoring (Expert)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '201': { description: Key saved and rescore run queued }
+  /api/publication/gate:
+    get:
+      summary: Evaluate publication completeness gate and return explicit hold reasons
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Gate readiness and hold reasons }
+  /api/publication/release:
+    post:
+      summary: Freeze and publish complete numbered revision if all gates pass (Publisher)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '201': { description: Revision published }
+        '409': { description: Blocked by publication gate }
+  /api/notifications/dispatch:
+    post:
+      summary: Dispatch result notifications with SMS cap and WhatsApp fallback
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Dispatch summary }
+  /api/departments/{departmentId}/updates:
+    get:
+      summary: Cursor-based recovery of signed selection updates for authorised department
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: departmentId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: cursor
+          in: query
+          schema: { type: integer }
+      responses:
+        '200': { description: Department selection events }
+        '403': { description: Cross-department access denied }
+  /api/results/status:
+    get:
+      summary: Public release status, active revision pointer and shift statistics
+      responses:
+        '200': { description: Release status or honest waiting message }
+  /api/results/candidate/{candidateId}:
+    get:
+      summary: Candidate result, rank and "Why did my marks change?" diff explanation
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: candidateId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Published candidate result }
+        '403': { description: Forbidden }
+        '404': { description: Results not published yet }
+  /api/public/selection/{selectionToken}:
+    get:
+      summary: Public opaque selection token validity check (zero PII)
+      parameters:
+        - name: selectionToken
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: CURRENT, SUPERSEDED or UNKNOWN }
+  /api/results/replay:
+    post:
+      summary: Rebuild results-reader projection database from durable publication history
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Rebuilt revision count and merit digest }
