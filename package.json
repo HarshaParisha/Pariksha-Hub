@@ -1,0 +1,35 @@
+{
+  "name": "pariksha-hub",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ParikshaHub — Exam administration platform for the Saptagiri State Recruitment Board",
+  "type": "module",
+  "scripts": {
+    "start": "tsx scripts/start-cluster.ts",
+    "start:seed": "tsx scripts/seed-fixtures.ts",
+    "dev": "tsx scripts/start-cluster.ts",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "test:unit": "vitest run tests/unit",
+    "test:invariants": "vitest run tests/invariants",
+    "scenario": "tsx scripts/scenario-runner.ts",
+    "scenario:all": "tsx scripts/scenario-runner.ts --all",
+    "loadtest": "tsx scripts/load-test.ts",
+    "evidence": "tsx scripts/generate-evidence.ts"
+  },
+  "dependencies": {
+    "@pariksha/contracts": "workspace:*",
+    "dotenv": "^16.4.7",
+    "tsx": "^4.19.2",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
