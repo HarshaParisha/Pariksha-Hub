@@ -1,0 +1,233 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres_admin_dev_only
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: pariksha
+      RABBITMQ_DEFAULT_PASS: pariksha_dev
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      sleep 4;
+      mc alias set local http://minio:9000 minioadmin minioadmin;
+      mc mb -p local/pariksha-hub-artifacts || true;
+      exit 0;
+      "
+
+  simulators:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        TARGET_DIR: services/simulators
+    environment:
+      INFRA_MODE: external
+      SIMULATORS_PORT: 4005
+      ADMISSIONS_URL: http://admissions-payments:4001
+      SCORING_URL: http://scans-scoring:4003
+      ENABLE_TEST_CONTROLS: "true"
+    ports:
+      - "4005:4005"
+
+  admissions-payments:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        TARGET_DIR: services/admissions-payments
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      INFRA_MODE: external
+      ADMISSIONS_PORT: 4001
+      ADMISSIONS_DATABASE_URL: postgresql://admissions_user:admissions_dev_pass@postgres:5432/admissions_db
+      RABBITMQ_URL: amqp://pariksha:pariksha_dev@rabbitmq:5672
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: pariksha-hub-artifacts
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      SIMULATORS_URL: http://simulators:4005
+      ADMISSIONS_URL: http://admissions-payments:4001
+      ENABLE_TEST_CONTROLS: "true"
+    ports:
+      - "4001:4001"
+
+  allocation-cards:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        TARGET_DIR: services/allocation-cards
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      INFRA_MODE: external
+      ALLOCATION_PORT: 4002
+      ALLOCATION_DATABASE_URL: postgresql://allocation_user:allocation_dev_pass@postgres:5432/allocation_db
+      RABBITMQ_URL: amqp://pariksha:pariksha_dev@rabbitmq:5672
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: pariksha-hub-artifacts
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      ENABLE_TEST_CONTROLS: "true"
+    ports:
+      - "4002:4002"
+
+  scans-scoring:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        TARGET_DIR: services/scans-scoring
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      INFRA_MODE: external
+      SCORING_PORT: 4003
+      SCORING_DATABASE_URL: postgresql://scoring_user:scoring_dev_pass@postgres:5432/scoring_db
+      RABBITMQ_URL: amqp://pariksha:pariksha_dev@rabbitmq:5672
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: pariksha-hub-artifacts
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      SIMULATORS_URL: http://simulators:4005
+      ENABLE_TEST_CONTROLS: "true"
+    ports:
+      - "4003:4003"
+
+  results-reader:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        TARGET_DIR: services/results-reader
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      INFRA_MODE: external
+      RESULTS_PORT: 4004
+      RESULTS_DATABASE_URL: postgresql://results_user:results_dev_pass@postgres:5432/results_db
+      RABBITMQ_URL: amqp://pariksha:pariksha_dev@rabbitmq:5672
+      REDIS_URL: redis://redis:6379
+      SCORING_URL: http://scans-scoring:4003
+      ENABLE_TEST_CONTROLS: "true"
+    ports:
+      - "4004:4004"
+
+  cards-worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        TARGET_DIR: workers/cards-worker
+    depends_on:
+      - allocation-cards
+      - rabbitmq
+    environment:
+      INFRA_MODE: external
+      CARDS_WORKER_PORT: 4006
+      ALLOCATION_URL: http://allocation-cards:4002
+      RABBITMQ_URL: amqp://pariksha:pariksha_dev@rabbitmq:5672
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: pariksha-hub-artifacts
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+
+  scoring-worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        TARGET_DIR: workers/scoring-worker
+    depends_on:
+      - scans-scoring
+      - rabbitmq
+    environment:
+      INFRA_MODE: external
+      SCORING_WORKER_PORT: 4007
+      SCORING_URL: http://scans-scoring:4003
+      RABBITMQ_URL: amqp://pariksha:pariksha_dev@rabbitmq:5672
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: pariksha-hub-artifacts
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.service
+      args:
+        TARGET_DIR: apps/web
+    depends_on:
+      - admissions-payments
+      - allocation-cards
+      - scans-scoring
+      - results-reader
+    environment:
+      ADMISSIONS_URL: http://admissions-payments:4001
+      ALLOCATION_URL: http://allocation-cards:4002
+      SCORING_URL: http://scans-scoring:4003
+      RESULTS_URL: http://results-reader:4004
+    ports:
+      - "5173:5173"
