@@ -14,9 +14,11 @@ import {
   EXAM_TITLE,
   OBJECTION_FEE_PAISE,
   SHIFTS,
+  buildServiceUrl,
   formatError,
   hashPassword,
   issueDemoToken,
+  resolveRuntimeKey,
   signAuthToken,
   verifyHmacPayload,
   verifyPassword,
@@ -39,9 +41,9 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.ADMISSIONS_PORT || 4001);
-const SIMULATORS_URL = process.env.SIMULATORS_URL || 'http://127.0.0.1:4005';
-const ADMISSIONS_URL = process.env.ADMISSIONS_URL || `http://127.0.0.1:${PORT}`;
-const WEBHOOK_SECRET = process.env.WEBHOOK_HMAC_SECRET || 'local-dev-webhook-hmac-key-change-me';
+const getSimulatorsUrl = () => process.env.SIMULATORS_URL || 'http://127.0.0.1:4005';
+const getAdmissionsUrl = () => process.env.ADMISSIONS_URL || (process.env.VERCEL ? '' : `http://127.0.0.1:${PORT}`);
+const WEBHOOK_SECRET = resolveRuntimeKey('WEBHOOK_HMAC_SECRET');
 
 const clock = createServiceClock();
 const telemetry = new ServiceTelemetry('admissions-payments');
@@ -56,7 +58,9 @@ const broker = createBrokerClient();
 await broker.assertTopology().catch(() => undefined);
 const objectStore = createObjectStoreClient();
 const outboxRelay = new OutboxRelay(db, broker, telemetry);
-outboxRelay.start(200);
+if (!process.env.VERCEL) {
+  outboxRelay.start(200);
+}
 
 interface ApplicationRow {
   candidate_id: string;
@@ -395,7 +399,7 @@ function makeDefaultPhotoBytes(candidateId: string, version: number): Buffer {
   return Buffer.from(svg, 'utf8');
 }
 
-const app = express();
+const app: express.Express = express();
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 app.use(correlationMiddleware(telemetry));
@@ -1283,7 +1287,7 @@ app.post(
 
     const purpose = prep.purpose!;
     try {
-      const gwRes = await fetch(`${SIMULATORS_URL}/gateway/payments`, {
+      const gwRes = await fetch(buildServiceUrl(getSimulatorsUrl(), '/gateway/payments'), {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -1294,7 +1298,7 @@ app.post(
           idempotencyKey: purpose.idempotency_key,
           amountPaise: purpose.amount_paise,
           currency: purpose.currency,
-          callbackUrl: `${ADMISSIONS_URL}/api/payments/webhook`,
+          callbackUrl: getAdmissionsUrl() ? buildServiceUrl(getAdmissionsUrl(), '/api/payments/webhook') : undefined,
         }),
         signal: AbortSignal.timeout(4000),
       });
@@ -1474,7 +1478,7 @@ app.post('/api/payments/:purposeRef/reconcile', requireAuth, async (req, res) =>
   }
 
   const statusRes = await fetch(
-    `${SIMULATORS_URL}/gateway/payments/status/${encodeURIComponent(purposeRef)}`,
+    buildServiceUrl(getSimulatorsUrl(), `/gateway/payments/status/${encodeURIComponent(purposeRef)}`),
     { headers: { 'x-correlation-id': req.correlationId } }
   );
   const gwStatus = (await statusRes.json()) as {
@@ -1598,7 +1602,7 @@ app.post('/api/objections', requireAuth, requireRole('CANDIDATE', 'SYSTEM'), asy
     }
   });
 
-  const gwRes = await fetch(`${SIMULATORS_URL}/gateway/payments`, {
+  const gwRes = await fetch(buildServiceUrl(getSimulatorsUrl(), '/gateway/payments'), {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-correlation-id': req.correlationId },
     body: JSON.stringify({
@@ -1606,7 +1610,7 @@ app.post('/api/objections', requireAuth, requireRole('CANDIDATE', 'SYSTEM'), asy
       idempotencyKey: idemKey,
       amountPaise: OBJECTION_FEE_PAISE,
       currency: CURRENCY,
-      callbackUrl: `${ADMISSIONS_URL}/api/payments/webhook`,
+      callbackUrl: getAdmissionsUrl() ? buildServiceUrl(getAdmissionsUrl(), '/api/payments/webhook') : undefined,
     }),
   });
   if (!gwRes.ok) {
@@ -1756,7 +1760,7 @@ app.post(
       refundIdemKey,
     ]);
 
-    const gwRes = await fetch(`${SIMULATORS_URL}/gateway/refunds`, {
+    const gwRes = await fetch(buildServiceUrl(getSimulatorsUrl(), '/gateway/refunds'), {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-correlation-id': req.correlationId },
       body: JSON.stringify({
@@ -1835,6 +1839,10 @@ app.post('/internal/test/reset', requireTestControls, async (_req, res) => {
   res.json({ ok: true });
 });
 
-app.listen(PORT, () => {
-  process.stdout.write(`admissions-payments listening on http://127.0.0.1:${PORT}\n`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    process.stdout.write(`admissions-payments listening on http://127.0.0.1:${PORT}\n`);
+  });
+}
+
+export default app;

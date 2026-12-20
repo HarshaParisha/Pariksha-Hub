@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { formatError, verifyAuthToken, type AuthSession, type Role } from '@pariksha/contracts';
+import { formatError, resolveRuntimeKey, verifyAuthToken, type AuthSession, type Role } from '@pariksha/contracts';
 
 declare global {
   namespace Express {
@@ -85,7 +85,7 @@ export function requireDemoLogin(req: Request, res: Response, next: NextFunction
 }
 
 export function getInternalServiceSecret(): string {
-  return process.env.INTERNAL_SERVICE_SECRET || 'local-dev-internal-service-secret';
+  return resolveRuntimeKey('INTERNAL_SERVICE_SECRET');
 }
 
 export function requireInternalAuth(req: Request, res: Response, next: NextFunction): void {

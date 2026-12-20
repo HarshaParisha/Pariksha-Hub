@@ -8,12 +8,13 @@ import {
   QUEUES,
   QUESTIONS_PER_PAPER,
   ScoringJobPayloadV1,
+  buildServiceUrl,
 } from '@pariksha/contracts';
 import { ServiceTelemetry } from '@pariksha/tracing';
 import { createBrokerClient, createObjectStoreClient, getInternalServiceSecret } from '@pariksha/infra';
 
 const PORT = Number(process.env.SCORING_WORKER_PORT || 4007);
-const SCORING_URL = process.env.SCORING_URL || 'http://127.0.0.1:4003';
+const getScoringUrl = () => process.env.SCORING_URL || 'http://127.0.0.1:4003';
 const STEP_DELAY_MS = Number(process.env.SCORING_WORKER_STEP_DELAY_MS || 25);
 const WORKER_ID = process.env.WORKER_ID || `scoring-worker-${process.pid}`;
 
@@ -68,12 +69,13 @@ function scoreAnswers(answers: Array<string | null>, keyItems: KeyItem[]) {
   return { rawUnits, wrongCount, outcomes };
 }
 
+if (!process.env.VERCEL) {
 // Queue 1: Scan batch intake & verification
 await broker.consume(
   QUEUES.SCANS_INTAKE,
   async (msg) => {
     const { batchId, hubId } = msg.envelope.payload as { batchId: string; hubId: string };
-    const bundleRes = await fetch(`${SCORING_URL}/internal/scans/batches/${batchId}/bundle`, {
+    const bundleRes = await fetch(buildServiceUrl(getScoringUrl(), `/internal/scans/batches/${batchId}/bundle`), {
       headers: { 'x-internal-service-key': getInternalServiceSecret() },
     });
     if (!bundleRes.ok) {
@@ -94,7 +96,7 @@ await broker.consume(
     const actualSha = crypto.createHash('sha256').update(assembled).digest('hex');
 
     if (assembled.length !== batch.declared_size || actualSha !== batch.declared_sha256) {
-      await fetch(`${SCORING_URL}/internal/scans/batches/${batchId}/intake-result`, {
+      await fetch(buildServiceUrl(getScoringUrl(), `/internal/scans/batches/${batchId}/intake-result`), {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -168,7 +170,7 @@ await broker.consume(
       }
     }
 
-    await fetch(`${SCORING_URL}/internal/scans/batches/${batchId}/intake-result`, {
+    await fetch(buildServiceUrl(getScoringUrl(), `/internal/scans/batches/${batchId}/intake-result`), {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -202,7 +204,10 @@ await broker.consume(
     }
 
     const dataRes = await fetch(
-      `${SCORING_URL}/internal/scoring/job-data?logicalSheetId=${encodeURIComponent(job.logicalSheetId)}&paperId=${encodeURIComponent(job.paperId)}&keyVersion=${job.keyVersion}`,
+      buildServiceUrl(
+        getScoringUrl(),
+        `/internal/scoring/job-data?logicalSheetId=${encodeURIComponent(job.logicalSheetId)}&paperId=${encodeURIComponent(job.paperId)}&keyVersion=${job.keyVersion}`
+      ),
       { headers: { 'x-internal-service-key': getInternalServiceSecret() } }
     );
     if (!dataRes.ok) {
@@ -214,7 +219,7 @@ await broker.consume(
     };
 
     const computed = scoreAnswers(sheet.answers_json, keyItems);
-    const commitRes = await fetch(`${SCORING_URL}/internal/scoring/commit`, {
+    const commitRes = await fetch(buildServiceUrl(getScoringUrl(), '/internal/scoring/commit'), {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -244,8 +249,9 @@ await broker.consume(
   },
   { prefetch: 2, consumerId: `${WORKER_ID}-scoring`, maxRetries: 5, retryDelayMs: 300 }
 );
+}
 
-const app = express();
+const app: express.Express = express();
 app.get('/health', (_req, res) => {
   res.json({
     status: 'ok',
@@ -256,6 +262,10 @@ app.get('/health', (_req, res) => {
   });
 });
 
-app.listen(PORT, () => {
-  process.stdout.write(`${WORKER_ID} listening on http://127.0.0.1:${PORT}\n`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    process.stdout.write(`${WORKER_ID} listening on http://127.0.0.1:${PORT}\n`);
+  });
+}
+
+export default app;

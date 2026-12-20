@@ -71,7 +71,8 @@ export class ControlledClusterClock implements Clock {
     if (!force && nowReal - this.lastFetchAt < 250) return;
     this.lastFetchAt = nowReal;
     try {
-      const res = await fetch(`${this.infraUrl}/internal/clock`, {
+      const clockUrl = new URL('/internal/clock', this.infraUrl.endsWith('/') ? this.infraUrl : `${this.infraUrl}/`).toString();
+      const res = await fetch(clockUrl, {
         signal: AbortSignal.timeout(800),
       });
       if (!res.ok) return;

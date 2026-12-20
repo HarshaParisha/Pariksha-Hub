@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { buildServiceUrl } from '@pariksha/contracts';
 import {
   S3Client,
   PutObjectCommand,
@@ -30,7 +31,7 @@ export class LocalObjectStoreClient implements ObjectStoreClient {
     contentType = 'application/octet-stream'
   ): Promise<StoredObjectMeta> {
     const sha256 = crypto.createHash('sha256').update(body).digest('hex');
-    const res = await fetch(`${this.infraUrl}/s3/${encodeURIComponent(key)}`, {
+    const res = await fetch(buildServiceUrl(this.infraUrl, `/s3/${encodeURIComponent(key)}`), {
       method: 'PUT',
       headers: {
         'content-type': contentType,
@@ -47,7 +48,7 @@ export class LocalObjectStoreClient implements ObjectStoreClient {
   async getObject(
     key: string
   ): Promise<{ body: Buffer; contentType: string; sha256: string } | null> {
-    const res = await fetch(`${this.infraUrl}/s3/${encodeURIComponent(key)}`);
+    const res = await fetch(buildServiceUrl(this.infraUrl, `/s3/${encodeURIComponent(key)}`));
     if (res.status === 404) return null;
     if (!res.ok) {
       throw new Error(`LocalObjectStore GET failed (${res.status}) for ${key}`);
@@ -61,7 +62,7 @@ export class LocalObjectStoreClient implements ObjectStoreClient {
   }
 
   async headObject(key: string): Promise<StoredObjectMeta | null> {
-    const res = await fetch(`${this.infraUrl}/s3/${encodeURIComponent(key)}`, {
+    const res = await fetch(buildServiceUrl(this.infraUrl, `/s3/${encodeURIComponent(key)}`), {
       method: 'HEAD',
     });
     if (res.status === 404) return null;
@@ -75,7 +76,7 @@ export class LocalObjectStoreClient implements ObjectStoreClient {
   }
 
   async deleteObject(key: string): Promise<void> {
-    await fetch(`${this.infraUrl}/s3/${encodeURIComponent(key)}`, { method: 'DELETE' });
+    await fetch(buildServiceUrl(this.infraUrl, `/s3/${encodeURIComponent(key)}`), { method: 'DELETE' });
   }
 }
 
@@ -85,13 +86,18 @@ export class S3ObjectStoreClient implements ObjectStoreClient {
 
   constructor() {
     this.bucket = process.env.S3_BUCKET || 'pariksha-hub-artifacts';
+    const accessKeyId = process.env.S3_ACCESS_KEY;
+    const secretAccessKey = process.env.S3_SECRET_KEY;
+    if (!accessKeyId || !secretAccessKey) {
+      throw new Error('S3_ACCESS_KEY and S3_SECRET_KEY are required in external mode');
+    }
     this.s3 = new S3Client({
       endpoint: process.env.S3_ENDPOINT || 'http://localhost:9000',
       region: process.env.S3_REGION || 'ap-south-1',
       forcePathStyle: true,
       credentials: {
-        accessKeyId: process.env.S3_ACCESS_KEY || 'minioadmin',
-        secretAccessKey: process.env.S3_SECRET_KEY || 'minioadmin',
+        accessKeyId,
+        secretAccessKey,
       },
     });
   }

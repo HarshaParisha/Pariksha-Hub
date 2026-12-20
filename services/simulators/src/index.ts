@@ -8,6 +8,8 @@ import {
   CURRENCY,
   QUESTIONS_PER_PAPER,
   SHIFTS,
+  buildServiceUrl,
+  resolveRuntimeKey,
   signAuthToken,
   signHmacPayload,
   verifyHmacPayload,
@@ -20,12 +22,12 @@ import { requireTestControls } from '@pariksha/infra';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 const PORT = Number(process.env.SIMULATORS_PORT || 4005);
-const WEBHOOK_SECRET = process.env.WEBHOOK_HMAC_SECRET || 'local-dev-webhook-hmac-key-change-me';
-const DEPT_SECRET = process.env.DEPT_HMAC_SECRET || 'local-dev-dept-hmac-key-change-me';
-const ADMISSIONS_URL = process.env.ADMISSIONS_URL || 'http://127.0.0.1:4001';
-const ALLOCATION_URL = process.env.ALLOCATION_URL || 'http://127.0.0.1:4002';
-const SCORING_URL = process.env.SCORING_URL || 'http://127.0.0.1:4003';
-const LOCAL_INFRA_URL = process.env.LOCAL_INFRA_URL || 'http://127.0.0.1:4090';
+const WEBHOOK_SECRET = resolveRuntimeKey('WEBHOOK_HMAC_SECRET');
+const DEPT_SECRET = resolveRuntimeKey('DEPT_HMAC_SECRET');
+const getAdmissionsUrl = () => process.env.ADMISSIONS_URL || 'http://127.0.0.1:4001';
+const getAllocationUrl = () => process.env.ALLOCATION_URL || 'http://127.0.0.1:4002';
+const getScoringUrl = () => process.env.SCORING_URL || 'http://127.0.0.1:4003';
+const getLocalInfraUrl = () => process.env.LOCAL_INFRA_URL || 'http://127.0.0.1:4090';
 
 const clock = createServiceClock();
 const telemetry = new ServiceTelemetry('simulators');
@@ -133,7 +135,7 @@ async function deliverGatewayCallback(capture: GatewayCapture, correlationId: st
   };
   const raw = JSON.stringify(body);
   const signature = signHmacPayload(raw, WEBHOOK_SECRET);
-  const res = await fetch(capture.callbackUrl || `${ADMISSIONS_URL}/api/payments/webhook`, {
+  const res = await fetch(capture.callbackUrl || buildServiceUrl(getAdmissionsUrl(), '/api/payments/webhook'), {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -145,10 +147,17 @@ async function deliverGatewayCallback(capture: GatewayCapture, correlationId: st
   return { status: res.status, callbackEventId: evtId, body: await res.json().catch(() => null) };
 }
 
-const app = express();
+const app: express.Express = express();
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 app.use(correlationMiddleware(telemetry));
+// Align Vercel Services public rewrite (/api/demo/*) with local Vite proxy (/api/demo/* -> /internal/demo/*)
+app.use((req, _res, next) => {
+  if (req.url === '/api/demo' || req.url.startsWith('/api/demo/')) {
+    req.url = `/internal/demo${req.url.slice('/api/demo'.length)}`;
+  }
+  next();
+});
 
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: 'simulators' });
@@ -251,7 +260,7 @@ app.post('/gateway/payments', async (req, res) => {
     status,
     capturedAt: clock.nowIso(),
     refundedPaise: 0,
-    callbackUrl: callbackUrl || `${ADMISSIONS_URL}/api/payments/webhook`,
+    callbackUrl: callbackUrl || buildServiceUrl(getAdmissionsUrl(), '/api/payments/webhook'),
     refunds: [],
   };
   capturesByPurpose.set(purposeRef, capture);
@@ -575,7 +584,7 @@ app.post('/internal/department/recover', requireTestControls, async (req, res) =
     cursor?: number;
     token: string;
   };
-  const pullRes = await fetch(`${SCORING_URL}/api/departments/${departmentId}/updates?cursor=${cursor}`, {
+  const pullRes = await fetch(buildServiceUrl(getScoringUrl(), `/api/departments/${departmentId}/updates?cursor=${cursor}`), {
     headers: { authorization: `Bearer ${token}`, 'x-correlation-id': req.correlationId },
   });
   const data = (await pullRes.json()) as { updates?: DeptReceivedEvent[] };
@@ -610,7 +619,7 @@ app.get('/internal/demo/evidence', requireTestControls, (_req, res) => {
 
 app.get('/internal/demo/clock', requireTestControls, async (_req, res) => {
   try {
-    const r = await fetch(`${LOCAL_INFRA_URL}/internal/clock`, { signal: AbortSignal.timeout(1500) });
+    const r = await fetch(buildServiceUrl(getLocalInfraUrl(), '/internal/clock'), { signal: AbortSignal.timeout(1500) });
     if (!r.ok) {
       res.json({ controlled: false, nowIso: clock.nowIso() });
       return;
@@ -627,7 +636,7 @@ app.post('/internal/demo/clock', requireTestControls, async (req, res) => {
   try {
     if (action === 'advance') {
       const ms = Number(req.body?.ms || 30_000);
-      const r = await fetch(`${LOCAL_INFRA_URL}/internal/clock/advance`, {
+      const r = await fetch(buildServiceUrl(getLocalInfraUrl(), '/internal/clock/advance'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ ms }),
@@ -635,7 +644,7 @@ app.post('/internal/demo/clock', requireTestControls, async (req, res) => {
       res.status(r.status).json(await r.json());
       return;
     }
-    const r = await fetch(`${LOCAL_INFRA_URL}/internal/clock/set`, {
+    const r = await fetch(buildServiceUrl(getLocalInfraUrl(), '/internal/clock/set'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(req.body || { reset: true }),
@@ -651,9 +660,9 @@ app.get('/internal/demo/trace/:correlationId', requireTestControls, async (req, 
   const sysTok = signAuthToken({ userId: 'demo-trace-reader', role: 'SYSTEM' });
   const headers = { authorization: `Bearer ${sysTok}`, 'x-correlation-id': req.correlationId };
   const [adm, alloc, scr] = await Promise.all([
-    fetch(`${ADMISSIONS_URL}/api/trace/${encodeURIComponent(correlationId)}`, { headers }).then((r) => r.json()).catch(() => ({ traces: [] })),
-    fetch(`${ALLOCATION_URL}/api/trace/${encodeURIComponent(correlationId)}`, { headers }).then((r) => r.json()).catch(() => ({ traces: [] })),
-    fetch(`${SCORING_URL}/api/trace/${encodeURIComponent(correlationId)}`, { headers }).then((r) => r.json()).catch(() => ({ traces: [] })),
+    fetch(buildServiceUrl(getAdmissionsUrl(), `/api/trace/${encodeURIComponent(correlationId)}`), { headers }).then((r) => r.json()).catch(() => ({ traces: [] })),
+    fetch(buildServiceUrl(getAllocationUrl(), `/api/trace/${encodeURIComponent(correlationId)}`), { headers }).then((r) => r.json()).catch(() => ({ traces: [] })),
+    fetch(buildServiceUrl(getScoringUrl(), `/api/trace/${encodeURIComponent(correlationId)}`), { headers }).then((r) => r.json()).catch(() => ({ traces: [] })),
   ]);
   res.json({
     correlationId,
@@ -670,7 +679,7 @@ app.post('/internal/demo/scan-candidate', requireTestControls, async (req, res) 
   const sysTok = signAuthToken({ userId: 'demo-scan-helper', role: 'SYSTEM' });
   const hubTok = signAuthToken({ userId: 'staff-scanhub-1', role: 'SCAN_HUB', hubId: 'HUB-01' });
 
-  const cardRes = await fetch(`${ALLOCATION_URL}/api/cards/${encodeURIComponent(candidateId)}`, {
+  const cardRes = await fetch(buildServiceUrl(getAllocationUrl(), `/api/cards/${encodeURIComponent(candidateId)}`), {
     headers: { authorization: `Bearer ${sysTok}`, 'x-correlation-id': req.correlationId },
   });
   const cardData = (await cardRes.json().catch(() => ({}))) as { allocation?: { shift_id: string } | null };
@@ -704,7 +713,7 @@ app.post('/internal/demo/scan-candidate', requireTestControls, async (req, res) 
   const batchId = `BATCH-DEMO-${candidateId}-${Date.now()}`;
 
   const h = { 'content-type': 'application/json', authorization: `Bearer ${hubTok}`, 'x-correlation-id': req.correlationId };
-  const b1 = await fetch(`${SCORING_URL}/api/scans/batches`, {
+  const b1 = await fetch(buildServiceUrl(getScoringUrl(), '/api/scans/batches'), {
     method: 'POST',
     headers: h,
     body: JSON.stringify({
@@ -720,7 +729,7 @@ app.post('/internal/demo/scan-candidate', requireTestControls, async (req, res) 
     res.status(b1.status).json(await b1.json());
     return;
   }
-  const b2 = await fetch(`${SCORING_URL}/api/scans/batches/${batchId}/parts/0`, {
+  const b2 = await fetch(buildServiceUrl(getScoringUrl(), `/api/scans/batches/${batchId}/parts/0`), {
     method: 'PUT',
     headers: h,
     body: JSON.stringify({ contentBase64: bundle.toString('base64'), sha256: sha }),
@@ -729,7 +738,7 @@ app.post('/internal/demo/scan-candidate', requireTestControls, async (req, res) 
     res.status(b2.status).json(await b2.json());
     return;
   }
-  const b3 = await fetch(`${SCORING_URL}/api/scans/batches/${batchId}/commit`, {
+  const b3 = await fetch(buildServiceUrl(getScoringUrl(), `/api/scans/batches/${batchId}/commit`), {
     method: 'POST',
     headers: h,
     body: JSON.stringify({}),
@@ -745,6 +754,10 @@ app.post('/internal/demo/scan-candidate', requireTestControls, async (req, res) 
   });
 });
 
-app.listen(PORT, () => {
-  process.stdout.write(`simulators listening on http://127.0.0.1:${PORT}\n`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    process.stdout.write(`simulators listening on http://127.0.0.1:${PORT}\n`);
+  });
+}
+
+export default app;

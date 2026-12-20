@@ -7,6 +7,7 @@ import {
   DEFAULT_EXAM_ID,
   QUEUES,
   RevisionPublishedPayloadV1,
+  buildServiceUrl,
   formatError,
 } from '@pariksha/contracts';
 import { formatIst } from '@pariksha/clock';
@@ -25,7 +26,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.RESULTS_PORT || 4004);
-const SCORING_URL = process.env.SCORING_URL || 'http://127.0.0.1:4003';
+const getScoringUrl = () => process.env.SCORING_URL || 'http://127.0.0.1:4003';
 
 const telemetry = new ServiceTelemetry('results-reader');
 const db = await createServiceDb({
@@ -120,6 +121,7 @@ async function applyRevisionProjectionTx(tx: SqlExecutor, p: PublishedPayload) {
   return digest;
 }
 
+if (!process.env.VERCEL) {
 await broker.consume(
   QUEUES.RESULTS_PROJECTION,
   async (msg) => {
@@ -158,8 +160,9 @@ await broker.consume(
   },
   { prefetch: 1, consumerId: 'results-reader-projection' }
 );
+}
 
-const app = express();
+const app: express.Express = express();
 app.use(cors());
 app.use(express.json());
 app.use(correlationMiddleware(telemetry));
@@ -408,7 +411,7 @@ app.post('/internal/test/wipe-projection', requireTestControls, async (_req, res
 });
 
 app.post('/api/results/replay', requireAuth, requireRole('PUBLISHER', 'CONTROLLER', 'SYSTEM'), async (req, res) => {
-  const histRes = await fetch(`${SCORING_URL}/internal/publication/history`, {
+  const histRes = await fetch(buildServiceUrl(getScoringUrl(), '/internal/publication/history'), {
     headers: {
       'x-correlation-id': req.correlationId,
       'x-internal-service-key': getInternalServiceSecret(),
@@ -477,6 +480,10 @@ app.post('/internal/test/reset', requireTestControls, async (_req, res) => {
   res.json({ ok: true });
 });
 
-app.listen(PORT, () => {
-  process.stdout.write(`results-reader listening on http://127.0.0.1:${PORT}\n`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    process.stdout.write(`results-reader listening on http://127.0.0.1:${PORT}\n`);
+  });
+}
+
+export default app;

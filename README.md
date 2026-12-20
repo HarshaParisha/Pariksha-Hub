@@ -4,9 +4,9 @@ ParikshaHub is a multi-service exam administration system built for the fictiona
 
 ## Prerequisites & Environment
 
-- **Node.js** `>= 20` and **pnpm** `>= 9` (for standalone local fallback — no Docker or external API keys required)
+- **Node.js** `>= 20` and **pnpm** `>= 9` (for standalone local fallback — ephemeral dev signing keys are generated under `.local-data/.dev-keys.json` automatically; no secrets in Git)
 - **Docker + Docker Compose** (optional, for PostgreSQL 16, Redis 7, RabbitMQ 3, and MinIO mode)
-- Optional local env file: copy `.env.example` to `.env` (`cp .env.example .env`); defaults work out of the box with no secrets.
+- **Compose / External Environment**: copy `.env.example` to `.env` (`cp .env.example .env`) and set database passwords/signing keys before running `docker compose up --build`. Local `pnpm start` works with no `.env` file.
 
 ## One-Command Clean Start
 
@@ -32,7 +32,7 @@ This single command starts all local processes (`local-infra`, `admissions-payme
 docker compose up --build
 ```
 
-Compose starts PostgreSQL (4 isolated DBs/users via `docker/init-db.sql`), Redis, RabbitMQ, MinIO, readiness-checked `minio-init`, all services, both worker pools, an idempotent one-shot `seed` container (`pnpm start:seed`), and the web portal on `http://localhost:5173`.
+Compose starts PostgreSQL (4 isolated DBs/users via `docker/init-db.sh` using credentials from `.env`), Redis, RabbitMQ, MinIO, readiness-checked `minio-init`, all services, both worker pools, an idempotent one-shot `seed` container (`pnpm start:seed`), and the web portal on `http://localhost:5173`.
 
 To run the required scenarios against the live Compose stack on a machine with Docker:
 

@@ -1,4 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -42,12 +43,21 @@ export class ClusterManager {
     private readonly rootDir: string,
     extraEnv: Record<string, string> = {}
   ) {
+    const keysDir = process.env.DEV_KEYS_DIR || path.join(this.rootDir, '.local-data');
+    const devKeys = this.loadOrCreateEphemeralDevKeys(keysDir);
+    for (const [k, v] of Object.entries(devKeys)) {
+      if (!process.env[k]) process.env[k] = v;
+    }
     this.baseEnv = {
       ...(process.env as Record<string, string>),
       INFRA_MODE: process.env.INFRA_MODE || 'local',
       ENABLE_TEST_CONTROLS: 'true',
       ENABLE_DEMO_LOGIN: 'true',
-      INTERNAL_SERVICE_SECRET: process.env.INTERNAL_SERVICE_SECRET || 'local-dev-internal-service-secret',
+      AUTH_TOKEN_SECRET: process.env.AUTH_TOKEN_SECRET || devKeys.AUTH_TOKEN_SECRET,
+      WEBHOOK_HMAC_SECRET: process.env.WEBHOOK_HMAC_SECRET || devKeys.WEBHOOK_HMAC_SECRET,
+      DEPT_HMAC_SECRET: process.env.DEPT_HMAC_SECRET || devKeys.DEPT_HMAC_SECRET,
+      DOWNLOAD_HMAC_SECRET: process.env.DOWNLOAD_HMAC_SECRET || devKeys.DOWNLOAD_HMAC_SECRET,
+      INTERNAL_SERVICE_SECRET: process.env.INTERNAL_SERVICE_SECRET || devKeys.INTERNAL_SERVICE_SECRET,
       LOCAL_INFRA_URL: extraEnv.LOCAL_INFRA_URL || 'http://127.0.0.1:4090',
       ADMISSIONS_URL: extraEnv.ADMISSIONS_URL || 'http://127.0.0.1:4001',
       ALLOCATION_URL: extraEnv.ALLOCATION_URL || 'http://127.0.0.1:4002',
@@ -56,6 +66,31 @@ export class ClusterManager {
       SIMULATORS_URL: extraEnv.SIMULATORS_URL || 'http://127.0.0.1:4005',
       ...extraEnv,
     };
+  }
+
+  private loadOrCreateEphemeralDevKeys(dataDir: string): Record<string, string> {
+    const keyFile = path.join(dataDir, '.dev-keys.json');
+    if (fs.existsSync(keyFile)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(keyFile, 'utf8')) as Record<string, string>;
+        if (parsed.AUTH_TOKEN_SECRET && parsed.INTERNAL_SERVICE_SECRET) {
+          return parsed;
+        }
+      } catch {
+        // regenerate cleanly below
+      }
+    }
+    const gen = () => crypto.randomBytes(24).toString('hex');
+    const created = {
+      AUTH_TOKEN_SECRET: gen(),
+      WEBHOOK_HMAC_SECRET: gen(),
+      DEPT_HMAC_SECRET: gen(),
+      DOWNLOAD_HMAC_SECRET: gen(),
+      INTERNAL_SERVICE_SECRET: gen(),
+    };
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(keyFile, JSON.stringify(created, null, 2), 'utf8');
+    return created;
   }
 
   async startProcess(spec: ManagedProcess, quiet = true): Promise<void> {

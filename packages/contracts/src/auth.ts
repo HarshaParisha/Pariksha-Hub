@@ -1,5 +1,59 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { DEMO_ACCOUNTS, type Role } from './constants.js';
+
+const cachedEphemeralKeys = new Map<string, string>();
+
+function findDevKeysPath(): string | null {
+  if (typeof process === 'undefined' || !process.cwd) return null;
+  if (process.env.LOCAL_DATA_DIR) {
+    return path.resolve(process.env.LOCAL_DATA_DIR, '.dev-keys.json');
+  }
+  let dir = process.cwd();
+  for (let i = 0; i < 5; i++) {
+    if (fs.existsSync(path.join(dir, 'pnpm-workspace.yaml'))) {
+      return path.join(dir, '.local-data', '.dev-keys.json');
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+/**
+ * Resolves a signing or internal key from environment variables.
+ * In local non-production mode (when env is unset), generates or reads
+ * an ephemeral key under `.local-data/.dev-keys.json` so no hardcoded
+ * secret literals live in source control.
+ */
+export function resolveRuntimeKey(envName: string): string {
+  const fromEnv = process.env[envName];
+  if (fromEnv && fromEnv.trim().length > 0) return fromEnv.trim();
+
+  const cached = cachedEphemeralKeys.get(envName);
+  if (cached) return cached;
+
+  if (process.env.INFRA_MODE !== 'external') {
+    const devKeysFile = findDevKeysPath();
+    if (devKeysFile && fs.existsSync(devKeysFile)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(devKeysFile, 'utf8')) as Record<string, string>;
+        if (parsed[envName]) {
+          cachedEphemeralKeys.set(envName, parsed[envName]);
+          return parsed[envName];
+        }
+      } catch {
+        // Ignore corrupt file and fall back to process-scoped key
+      }
+    }
+  }
+
+  const generated = crypto.randomBytes(32).toString('hex');
+  cachedEphemeralKeys.set(envName, generated);
+  return generated;
+}
 
 export interface AuthSession {
   userId: string;
@@ -42,7 +96,7 @@ export async function verifyPassword(password: string, storedHash: string): Prom
 }
 
 function getSecret(): string {
-  return process.env.AUTH_TOKEN_SECRET || 'local-dev-auth-signing-key-change-me';
+  return resolveRuntimeKey('AUTH_TOKEN_SECRET');
 }
 
 export function signAuthToken(session: Omit<AuthSession, 'issuedAt' | 'expiresAt'>, ttlSeconds = 86400): string {
@@ -78,6 +132,10 @@ export function verifyAuthToken(token: string): AuthSession | null {
   }
 }
 
+export function buildServiceUrl(baseUrl: string, pathname: string): string {
+  return new URL(pathname, baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`).toString();
+}
+
 export function issueDemoToken(userId: string): { token: string; session: AuthSession } | null {
   const acc = DEMO_ACCOUNTS.find((a) => a.userId === userId);
   if (!acc) return null;
@@ -108,7 +166,7 @@ export function verifyHmacPayload(payload: string, signature: string, secret: st
 }
 
 function getDownloadSecret(): string {
-  return process.env.DOWNLOAD_HMAC_SECRET || 'local-dev-download-hmac-key-change-me';
+  return resolveRuntimeKey('DOWNLOAD_HMAC_SECRET');
 }
 
 export function signScopedDownloadToken(candidateId: string, purpose: string, ttlSeconds = 120): string {

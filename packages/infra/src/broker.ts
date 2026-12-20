@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import amqplib from 'amqplib';
-import { QUEUE_BINDINGS, type EventEnvelope } from '@pariksha/contracts';
+import { buildServiceUrl, QUEUE_BINDINGS, type EventEnvelope } from '@pariksha/contracts';
 
 export interface BrokerMessage {
   deliveryId: string;
@@ -46,7 +46,7 @@ export class LocalBrokerClient implements BrokerClient {
   constructor(private readonly infraUrl: string) {}
 
   async assertTopology(): Promise<void> {
-    await fetch(`${this.infraUrl}/broker/topology`, {
+    await fetch(buildServiceUrl(this.infraUrl, '/broker/topology'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ bindings: QUEUE_BINDINGS }),
@@ -54,7 +54,7 @@ export class LocalBrokerClient implements BrokerClient {
   }
 
   async publish(routingKey: string, envelope: EventEnvelope): Promise<string> {
-    const res = await fetch(`${this.infraUrl}/broker/publish`, {
+    const res = await fetch(buildServiceUrl(this.infraUrl, '/broker/publish'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ routingKey, envelope }),
@@ -81,7 +81,7 @@ export class LocalBrokerClient implements BrokerClient {
     const heartbeatTimer = setInterval(async () => {
       if (!active || inFlightIds.size === 0) return;
       try {
-        await fetch(`${this.infraUrl}/broker/heartbeat`, {
+        await fetch(buildServiceUrl(this.infraUrl, '/broker/heartbeat'), {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ consumerId, deliveryIds: Array.from(inFlightIds) }),
@@ -99,7 +99,7 @@ export class LocalBrokerClient implements BrokerClient {
             continue;
           }
           const pullCount = Math.max(1, prefetch - inFlightIds.size);
-          const res = await fetch(`${this.infraUrl}/broker/pull`, {
+          const res = await fetch(buildServiceUrl(this.infraUrl, '/broker/pull'), {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ queue, consumerId, maxMessages: pullCount, leaseMs: 2500 }),
@@ -119,13 +119,13 @@ export class LocalBrokerClient implements BrokerClient {
               inFlightIds.add(msg.deliveryId);
               try {
                 await handler(msg);
-                await fetch(`${this.infraUrl}/broker/ack`, {
+                await fetch(buildServiceUrl(this.infraUrl, '/broker/ack'), {
                   method: 'POST',
                   headers: { 'content-type': 'application/json' },
                   body: JSON.stringify({ deliveryId: msg.deliveryId }),
                 });
               } catch {
-                await fetch(`${this.infraUrl}/broker/nack`, {
+                await fetch(buildServiceUrl(this.infraUrl, '/broker/nack'), {
                   method: 'POST',
                   headers: { 'content-type': 'application/json' },
                   body: JSON.stringify({
@@ -156,7 +156,7 @@ export class LocalBrokerClient implements BrokerClient {
   }
 
   async getQueueStats(queue: string): Promise<QueueStats> {
-    const res = await fetch(`${this.infraUrl}/broker/stats/${encodeURIComponent(queue)}`);
+    const res = await fetch(buildServiceUrl(this.infraUrl, `/broker/stats/${encodeURIComponent(queue)}`));
     if (!res.ok) {
       return { queue, readyCount: 0, inFlightCount: 0, dlqCount: 0, oldestAgeMs: 0 };
     }
@@ -351,7 +351,10 @@ export async function handleRabbitMqDeliveryFailure<T extends { content: Buffer;
 
 export function createBrokerClient(): BrokerClient {
   if (process.env.INFRA_MODE === 'external') {
-    const url = process.env.RABBITMQ_URL || 'amqp://pariksha:pariksha_dev@localhost:5672';
+    const url = process.env.RABBITMQ_URL;
+    if (!url) {
+      throw new Error('RABBITMQ_URL is required in external mode');
+    }
     return new RabbitMqBrokerClient(url);
   }
   const infraUrl = process.env.LOCAL_INFRA_URL || 'http://127.0.0.1:4090';

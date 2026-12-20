@@ -1,4 +1,5 @@
 import { Redis } from 'ioredis';
+import { buildServiceUrl } from '@pariksha/contracts';
 
 export interface CacheClient {
   get(key: string): Promise<string | null>;
@@ -13,7 +14,7 @@ export class LocalCacheClient implements CacheClient {
   constructor(private readonly infraUrl: string) {}
 
   async get(key: string): Promise<string | null> {
-    const res = await fetch(`${this.infraUrl}/cache/${encodeURIComponent(key)}`, {
+    const res = await fetch(buildServiceUrl(this.infraUrl, `/cache/${encodeURIComponent(key)}`), {
       signal: AbortSignal.timeout(1500),
     });
     if (res.status === 404) return null;
@@ -23,7 +24,7 @@ export class LocalCacheClient implements CacheClient {
   }
 
   async set(key: string, value: string, ttlSeconds = 300): Promise<void> {
-    const res = await fetch(`${this.infraUrl}/cache/${encodeURIComponent(key)}`, {
+    const res = await fetch(buildServiceUrl(this.infraUrl, `/cache/${encodeURIComponent(key)}`), {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ value, ttlSeconds }),
@@ -33,20 +34,20 @@ export class LocalCacheClient implements CacheClient {
   }
 
   async del(key: string): Promise<void> {
-    await fetch(`${this.infraUrl}/cache/${encodeURIComponent(key)}`, {
+    await fetch(buildServiceUrl(this.infraUrl, `/cache/${encodeURIComponent(key)}`), {
       method: 'DELETE',
     });
   }
 
   async delByPrefix(prefix: string): Promise<void> {
-    await fetch(`${this.infraUrl}/cache-prefix/${encodeURIComponent(prefix)}`, {
+    await fetch(buildServiceUrl(this.infraUrl, `/cache-prefix/${encodeURIComponent(prefix)}`), {
       method: 'DELETE',
     });
   }
 
   async ping(): Promise<boolean> {
     try {
-      const res = await fetch(`${this.infraUrl}/health`, { signal: AbortSignal.timeout(800) });
+      const res = await fetch(buildServiceUrl(this.infraUrl, '/health'), { signal: AbortSignal.timeout(800) });
       return res.ok;
     } catch {
       return false;

@@ -8,12 +8,13 @@ import {
   EXAM_TITLE,
   QUEUES,
   SHIFTS,
+  buildServiceUrl,
 } from '@pariksha/contracts';
 import { ServiceTelemetry } from '@pariksha/tracing';
 import { createBrokerClient, createObjectStoreClient, getInternalServiceSecret } from '@pariksha/infra';
 
 const PORT = Number(process.env.CARDS_WORKER_PORT || 4006);
-const ALLOCATION_URL = process.env.ALLOCATION_URL || 'http://127.0.0.1:4002';
+const getAllocationUrl = () => process.env.ALLOCATION_URL || 'http://127.0.0.1:4002';
 const STEP_DELAY_MS = Number(process.env.CARDS_WORKER_STEP_DELAY_MS || 40);
 const WORKER_ID = process.env.WORKER_ID || `cards-worker-${process.pid}`;
 
@@ -124,7 +125,7 @@ async function handleCardJob(envelope: { correlationId: string; payload: Record<
   const stored = await objectStore.putObject(pdfKey, pdfBytes, 'application/pdf');
   const sha256 = crypto.createHash('sha256').update(pdfBytes).digest('hex');
 
-  const commitRes = await fetch(`${ALLOCATION_URL}/internal/cards/commit`, {
+  const commitRes = await fetch(buildServiceUrl(getAllocationUrl(), '/internal/cards/commit'), {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -153,23 +154,25 @@ async function handleCardJob(envelope: { correlationId: string; payload: Record<
 }
 
 // Separate consumers for urgent reissue queue vs standard bulk generation queue
-await broker.consume(
-  QUEUES.CARDS_REISSUE_URGENT,
-  async (msg) => {
-    await handleCardJob(msg.envelope);
-  },
-  { prefetch: 4, consumerId: `${WORKER_ID}-urgent`, maxRetries: 5, retryDelayMs: 300 }
-);
+if (!process.env.VERCEL) {
+  await broker.consume(
+    QUEUES.CARDS_REISSUE_URGENT,
+    async (msg) => {
+      await handleCardJob(msg.envelope);
+    },
+    { prefetch: 4, consumerId: `${WORKER_ID}-urgent`, maxRetries: 5, retryDelayMs: 300 }
+  );
 
-await broker.consume(
-  QUEUES.CARDS_GENERATE,
-  async (msg) => {
-    await handleCardJob(msg.envelope);
-  },
-  { prefetch: 2, consumerId: `${WORKER_ID}-normal`, maxRetries: 5, retryDelayMs: 300 }
-);
+  await broker.consume(
+    QUEUES.CARDS_GENERATE,
+    async (msg) => {
+      await handleCardJob(msg.envelope);
+    },
+    { prefetch: 2, consumerId: `${WORKER_ID}-normal`, maxRetries: 5, retryDelayMs: 300 }
+  );
+}
 
-const app = express();
+const app: express.Express = express();
 app.get('/health', (_req, res) => {
   res.json({
     status: 'ok',
@@ -179,6 +182,10 @@ app.get('/health', (_req, res) => {
   });
 });
 
-app.listen(PORT, () => {
-  process.stdout.write(`${WORKER_ID} listening on http://127.0.0.1:${PORT}\n`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    process.stdout.write(`${WORKER_ID} listening on http://127.0.0.1:${PORT}\n`);
+  });
+}
+
+export default app;

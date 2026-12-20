@@ -8,7 +8,9 @@ import {
   DEPARTMENTS,
   QUEUES,
   SHIFTS,
+  buildServiceUrl,
   formatError,
+  resolveRuntimeKey,
   signHmacPayload,
   parseApplicationEligibleEvent,
 } from '@pariksha/contracts';
@@ -37,8 +39,8 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.SCORING_PORT || 4003);
-const SIMULATORS_URL = process.env.SIMULATORS_URL || 'http://127.0.0.1:4005';
-const DEPT_SECRET = process.env.DEPT_HMAC_SECRET || 'local-dev-dept-hmac-key-change-me';
+const getSimulatorsUrl = () => process.env.SIMULATORS_URL || 'http://127.0.0.1:4005';
+const DEPT_SECRET = resolveRuntimeKey('DEPT_HMAC_SECRET');
 
 const clock = createServiceClock();
 const telemetry = new ServiceTelemetry('scans-scoring');
@@ -53,9 +55,12 @@ const broker = createBrokerClient();
 await broker.assertTopology().catch(() => undefined);
 const objectStore = createObjectStoreClient();
 const outboxRelay = new OutboxRelay(db, broker, telemetry);
-outboxRelay.start(200);
+if (!process.env.VERCEL) {
+  outboxRelay.start(200);
+}
 
 // Consume admissions eligible roster so scans-scoring has DOB & name locally without querying admissions_db
+if (!process.env.VERCEL) {
 await broker.consume(
   QUEUES.ADMISSIONS_EVENTS,
   async (msg) => {
@@ -73,6 +78,7 @@ await broker.consume(
   },
   { prefetch: 4, consumerId: 'scans-scoring-roster' }
 );
+}
 
 async function getLatestKeyMap(exec: SqlExecutor = db) {
   const keys = await exec.query<{
@@ -194,7 +200,7 @@ async function computeReleaseGate(scheduledReleaseAt?: string | null) {
   };
 }
 
-const app = express();
+const app: express.Express = express();
 app.use(cors());
 app.use(express.json({ limit: '25mb' }));
 app.use(correlationMiddleware(telemetry));
@@ -1636,7 +1642,7 @@ async function deliverPendingDepartmentUpdates(correlationId: string) {
     const raw = JSON.stringify(row.payload_json);
     const sig = signHmacPayload(raw, DEPT_SECRET);
     try {
-      const res = await fetch(`${SIMULATORS_URL}/department/${row.department_id}/webhook`, {
+      const res = await fetch(buildServiceUrl(getSimulatorsUrl(), `/department/${row.department_id}/webhook`), {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -1734,7 +1740,7 @@ app.post('/api/notifications/dispatch', requireAuth, requireRole('PUBLISHER', 'C
     if (existing.rows.length > 0) continue;
 
     const msgText = `ParikshaHub: Result Revision ${rev.revision_number} published. Normalised score: ${r.normalisedMarks}.`;
-    const smsRes = await fetch(`${SIMULATORS_URL}/messaging/send`, {
+    const smsRes = await fetch(buildServiceUrl(getSimulatorsUrl(), '/messaging/send'), {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-correlation-id': req.correlationId },
       body: JSON.stringify({
@@ -1767,7 +1773,7 @@ app.post('/api/notifications/dispatch', requireAuth, requireRole('PUBLISHER', 'C
 
     // Rate-limited (429) or failed -> fall back to WhatsApp channel!
     const waKey = `NOTIF:${rev.revision_number}:${r.candidateId}:WHATSAPP`;
-    const waRes = await fetch(`${SIMULATORS_URL}/messaging/send`, {
+    const waRes = await fetch(buildServiceUrl(getSimulatorsUrl(), '/messaging/send'), {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-correlation-id': req.correlationId },
       body: JSON.stringify({
@@ -1841,6 +1847,10 @@ app.post('/internal/test/reset', requireTestControls, async (_req, res) => {
   res.json({ ok: true });
 });
 
-app.listen(PORT, () => {
-  process.stdout.write(`scans-scoring listening on http://127.0.0.1:${PORT}\n`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    process.stdout.write(`scans-scoring listening on http://127.0.0.1:${PORT}\n`);
+  });
+}
+
+export default app;

@@ -114,7 +114,7 @@ function getDefaultOffsetMs(): number {
 let clockOffsetMs = getDefaultOffsetMs();
 let fixedClockIso: string | null = null;
 
-const app = express();
+const app: express.Express = express();
 app.use(cors());
 
 // Raw binary routes for S3-compatible local store before JSON middleware
@@ -453,6 +453,10 @@ app.use('/cache-prefix', (req, res, next) => {
   res.status(204).end();
 });
 
-app.listen(PORT, () => {
-  process.stdout.write(`local-infra listening on http://127.0.0.1:${PORT}\n`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    process.stdout.write(`local-infra listening on http://127.0.0.1:${PORT}\n`);
+  });
+}
+
+export default app;

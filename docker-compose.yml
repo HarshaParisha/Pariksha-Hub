@@ -3,11 +3,15 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres_admin_dev_only
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      ADMISSIONS_DB_PASS: ${ADMISSIONS_DB_PASS:?Set ADMISSIONS_DB_PASS in .env}
+      ALLOCATION_DB_PASS: ${ALLOCATION_DB_PASS:?Set ALLOCATION_DB_PASS in .env}
+      SCORING_DB_PASS: ${SCORING_DB_PASS:?Set SCORING_DB_PASS in .env}
+      RESULTS_DB_PASS: ${RESULTS_DB_PASS:?Set RESULTS_DB_PASS in .env}
     ports:
       - "5432:5432"
     volumes:
-      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+      - ./docker/init-db.sh:/docker-entrypoint-initdb.d/init-db.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 5s
@@ -27,8 +31,8 @@ services:
   rabbitmq:
     image: rabbitmq:3-management-alpine
     environment:
-      RABBITMQ_DEFAULT_USER: pariksha
-      RABBITMQ_DEFAULT_PASS: pariksha_dev
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-pariksha}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?Set RABBITMQ_DEFAULT_PASS in .env}
     ports:
       - "5672:5672"
       - "15672:15672"
@@ -42,8 +46,8 @@ services:
     image: minio/minio:latest
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
     ports:
       - "9000:9000"
       - "9001:9001"
@@ -52,9 +56,12 @@ services:
     image: minio/mc:latest
     depends_on:
       - minio
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
     entrypoint: >
       /bin/sh -c "
-      until mc alias set local http://minio:9000 minioadmin minioadmin; do sleep 1; done;
+      until mc alias set local http://minio:9000 \"$MINIO_ROOT_USER\" \"$MINIO_ROOT_PASSWORD\"; do sleep 1; done;
       mc mb --ignore-existing local/pariksha-hub-artifacts;
       exit 0;
       "
@@ -73,7 +80,10 @@ services:
       SCORING_URL: http://scans-scoring:4003
       ENABLE_TEST_CONTROLS: "true"
       DEFAULT_DEMO_CLOCK_ISO: "2027-01-12T10:30:00+05:30"
-      INTERNAL_SERVICE_SECRET: local-dev-internal-service-secret
+      AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET:?Set AUTH_TOKEN_SECRET in .env}
+      WEBHOOK_HMAC_SECRET: ${WEBHOOK_HMAC_SECRET:?Set WEBHOOK_HMAC_SECRET in .env}
+      DEPT_HMAC_SECRET: ${DEPT_HMAC_SECRET:?Set DEPT_HMAC_SECRET in .env}
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:?Set INTERNAL_SERVICE_SECRET in .env}
     ports:
       - "4005:4005"
     healthcheck:
@@ -98,19 +108,22 @@ services:
     environment:
       INFRA_MODE: external
       ADMISSIONS_PORT: 4001
-      ADMISSIONS_DATABASE_URL: postgresql://admissions_user:admissions_dev_pass@postgres:5432/admissions_db
-      RABBITMQ_URL: amqp://pariksha:pariksha_dev@rabbitmq:5672
+      ADMISSIONS_DATABASE_URL: postgresql://admissions_user:${ADMISSIONS_DB_PASS}@postgres:5432/admissions_db
+      RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-pariksha}:${RABBITMQ_DEFAULT_PASS}@rabbitmq:5672
       REDIS_URL: redis://redis:6379
       S3_ENDPOINT: http://minio:9000
       S3_BUCKET: pariksha-hub-artifacts
-      S3_ACCESS_KEY: minioadmin
-      S3_SECRET_KEY: minioadmin
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
       SIMULATORS_URL: http://simulators:4005
       ADMISSIONS_URL: http://admissions-payments:4001
       ENABLE_TEST_CONTROLS: "true"
       ENABLE_DEMO_LOGIN: "true"
       DEFAULT_DEMO_CLOCK_ISO: "2027-01-12T10:30:00+05:30"
-      INTERNAL_SERVICE_SECRET: local-dev-internal-service-secret
+      AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET}
+      WEBHOOK_HMAC_SECRET: ${WEBHOOK_HMAC_SECRET}
+      DOWNLOAD_HMAC_SECRET: ${DOWNLOAD_HMAC_SECRET:?Set DOWNLOAD_HMAC_SECRET in .env}
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET}
     ports:
       - "4001:4001"
     healthcheck:
@@ -135,14 +148,16 @@ services:
     environment:
       INFRA_MODE: external
       ALLOCATION_PORT: 4002
-      ALLOCATION_DATABASE_URL: postgresql://allocation_user:allocation_dev_pass@postgres:5432/allocation_db
-      RABBITMQ_URL: amqp://pariksha:pariksha_dev@rabbitmq:5672
+      ALLOCATION_DATABASE_URL: postgresql://allocation_user:${ALLOCATION_DB_PASS}@postgres:5432/allocation_db
+      RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-pariksha}:${RABBITMQ_DEFAULT_PASS}@rabbitmq:5672
       S3_ENDPOINT: http://minio:9000
       S3_BUCKET: pariksha-hub-artifacts
-      S3_ACCESS_KEY: minioadmin
-      S3_SECRET_KEY: minioadmin
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
       ENABLE_TEST_CONTROLS: "true"
-      INTERNAL_SERVICE_SECRET: local-dev-internal-service-secret
+      AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET}
+      DOWNLOAD_HMAC_SECRET: ${DOWNLOAD_HMAC_SECRET}
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET}
     ports:
       - "4002:4002"
     healthcheck:
@@ -167,15 +182,17 @@ services:
     environment:
       INFRA_MODE: external
       SCORING_PORT: 4003
-      SCORING_DATABASE_URL: postgresql://scoring_user:scoring_dev_pass@postgres:5432/scoring_db
-      RABBITMQ_URL: amqp://pariksha:pariksha_dev@rabbitmq:5672
+      SCORING_DATABASE_URL: postgresql://scoring_user:${SCORING_DB_PASS}@postgres:5432/scoring_db
+      RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-pariksha}:${RABBITMQ_DEFAULT_PASS}@rabbitmq:5672
       S3_ENDPOINT: http://minio:9000
       S3_BUCKET: pariksha-hub-artifacts
-      S3_ACCESS_KEY: minioadmin
-      S3_SECRET_KEY: minioadmin
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
       SIMULATORS_URL: http://simulators:4005
       ENABLE_TEST_CONTROLS: "true"
-      INTERNAL_SERVICE_SECRET: local-dev-internal-service-secret
+      AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET}
+      DEPT_HMAC_SECRET: ${DEPT_HMAC_SECRET}
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET}
     ports:
       - "4003:4003"
     healthcheck:
@@ -200,12 +217,13 @@ services:
     environment:
       INFRA_MODE: external
       RESULTS_PORT: 4004
-      RESULTS_DATABASE_URL: postgresql://results_user:results_dev_pass@postgres:5432/results_db
-      RABBITMQ_URL: amqp://pariksha:pariksha_dev@rabbitmq:5672
+      RESULTS_DATABASE_URL: postgresql://results_user:${RESULTS_DB_PASS}@postgres:5432/results_db
+      RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-pariksha}:${RABBITMQ_DEFAULT_PASS}@rabbitmq:5672
       REDIS_URL: redis://redis:6379
       SCORING_URL: http://scans-scoring:4003
       ENABLE_TEST_CONTROLS: "true"
-      INTERNAL_SERVICE_SECRET: local-dev-internal-service-secret
+      AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET}
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET}
     ports:
       - "4004:4004"
     healthcheck:
@@ -231,12 +249,12 @@ services:
       INFRA_MODE: external
       CARDS_WORKER_PORT: 4006
       ALLOCATION_URL: http://allocation-cards:4002
-      RABBITMQ_URL: amqp://pariksha:pariksha_dev@rabbitmq:5672
+      RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-pariksha}:${RABBITMQ_DEFAULT_PASS}@rabbitmq:5672
       S3_ENDPOINT: http://minio:9000
       S3_BUCKET: pariksha-hub-artifacts
-      S3_ACCESS_KEY: minioadmin
-      S3_SECRET_KEY: minioadmin
-      INTERNAL_SERVICE_SECRET: local-dev-internal-service-secret
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4006/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 5s
@@ -260,12 +278,12 @@ services:
       INFRA_MODE: external
       SCORING_WORKER_PORT: 4007
       SCORING_URL: http://scans-scoring:4003
-      RABBITMQ_URL: amqp://pariksha:pariksha_dev@rabbitmq:5672
+      RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-pariksha}:${RABBITMQ_DEFAULT_PASS}@rabbitmq:5672
       S3_ENDPOINT: http://minio:9000
       S3_BUCKET: pariksha-hub-artifacts
-      S3_ACCESS_KEY: minioadmin
-      S3_SECRET_KEY: minioadmin
-      INTERNAL_SERVICE_SECRET: local-dev-internal-service-secret
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4007/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 5s
@@ -299,6 +317,7 @@ services:
       SCORING_URL: http://scans-scoring:4003
       RESULTS_URL: http://results-reader:4004
       SIMULATORS_URL: http://simulators:4005
+      AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET}
     command: ["pnpm", "start:seed"]
     restart: "no"
 

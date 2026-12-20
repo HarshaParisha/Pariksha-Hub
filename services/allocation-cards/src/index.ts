@@ -47,7 +47,9 @@ const broker = createBrokerClient();
 await broker.assertTopology().catch(() => undefined);
 const objectStore = createObjectStoreClient();
 const outboxRelay = new OutboxRelay(db, broker, telemetry);
-outboxRelay.start(200);
+if (!process.env.VERCEL) {
+  outboxRelay.start(200);
+}
 
 interface EligibleCandidateRow {
   candidate_id: string;
@@ -185,6 +187,7 @@ async function enqueueCardGenerationTx(
 }
 
 // Consume ApplicationEligible & PhotoUpdated from admissions-payments
+if (!process.env.VERCEL) {
 await broker.consume(
   QUEUES.ALLOCATION_EVENTS,
   async (msg) => {
@@ -254,8 +257,9 @@ await broker.consume(
   },
   { prefetch: 4, consumerId: 'allocation-cards-inbox' }
 );
+}
 
-const app = express();
+const app: express.Express = express();
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 app.use(correlationMiddleware(telemetry));
@@ -1132,6 +1136,10 @@ app.post('/internal/test/reset', requireTestControls, async (_req, res) => {
   res.json({ ok: true });
 });
 
-app.listen(PORT, () => {
-  process.stdout.write(`allocation-cards listening on http://127.0.0.1:${PORT}\n`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    process.stdout.write(`allocation-cards listening on http://127.0.0.1:${PORT}\n`);
+  });
+}
+
+export default app;
