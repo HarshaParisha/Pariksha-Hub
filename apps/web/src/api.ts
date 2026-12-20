@@ -1,7 +1,15 @@
+import { handleDemoFallback, isDemoBrowserToken } from './demo-store';
+
 export async function apiFetch<T = unknown>(
   url: string,
   options: RequestInit & { token?: string } = {}
 ): Promise<{ ok: boolean; status: number; data: T }> {
+  // If running in browser demo fallback session, serve consistent demo data directly
+  if (isDemoBrowserToken(options.token) && !url.startsWith('/api/auth/login')) {
+    const demo = handleDemoFallback<T>(url, options);
+    if (demo) return demo;
+  }
+
   const headers: Record<string, string> = {
     'content-type': 'application/json',
     ...((options.headers as Record<string, string>) || {}),
@@ -9,9 +17,26 @@ export async function apiFetch<T = unknown>(
   if (options.token) {
     headers['authorization'] = `Bearer ${options.token}`;
   }
-  const res = await fetch(url, { ...options, headers });
-  const data = (await res.json().catch(() => ({}))) as T;
-  return { ok: res.ok, status: res.status, data };
+
+  try {
+    const res = await fetch(url, { ...options, headers });
+    const ct = res.headers.get('content-type') || '';
+    const isJson = ct.includes('application/json');
+    const data = isJson ? ((await res.json().catch(() => ({}))) as T) : ({} as T);
+
+    // Only trigger browser demo fallback on backend infrastructure failures (5xx / non-JSON gateway error),
+    // never masking genuine 400/401/403/409 JSON validation responses from a live backend.
+    if (!res.ok && (res.status >= 500 || !isJson)) {
+      const demo = handleDemoFallback<T>(url, options);
+      if (demo) return demo;
+    }
+
+    return { ok: res.ok, status: res.status, data };
+  } catch {
+    const demo = handleDemoFallback<T>(url, options);
+    if (demo) return demo;
+    return { ok: false, status: 0, data: {} as T };
+  }
 }
 
 export function formatIst(iso?: string | null): string {

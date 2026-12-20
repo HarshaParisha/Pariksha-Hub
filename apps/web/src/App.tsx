@@ -7,6 +7,7 @@ import {
   type DemoAccount,
 } from '@pariksha/contracts';
 import { apiFetch, formatIst } from './api';
+import { createDemoFixtureSession } from './demo-store';
 import { AuthPage, type CandidateProfile, type CandidateSessionPayload } from './components/AuthPages';
 import { CandidatePortalApp, type CandidatePortalSession } from './components/CandidatePortalApp';
 import { HelpPage } from './components/HelpPage';
@@ -248,13 +249,13 @@ export function App() {
     navigate('/');
   }
 
-  async function loginDemoFixture(userId: string) {
+  async function loginDemoFixture(userId: string, redirectPath?: string | null) {
     const res = await apiFetch<{ token: string; session: SessionState }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ userId }),
     });
-    if (res.ok) {
-      const acc = DEMO_ACCOUNTS.find((a) => a.userId === userId);
+    const acc = DEMO_ACCOUNTS.find((a) => a.userId === userId);
+    if (res.ok && res.data?.session) {
       setDemoSession({
         ...res.data.session,
         token: res.data.token,
@@ -262,9 +263,20 @@ export function App() {
       });
       setDemoVerifyOpen(false);
       setAnnouncement(`Signed in as ${acc?.label || userId}`);
-      if (route.area === 'tech' && route.mode !== 'console') {
-        navigate('/technical-demo?tab=console');
-      }
+      navigate(redirectPath || '/technical-demo?tab=console');
+      return;
+    }
+
+    const fallback = createDemoFixtureSession(userId);
+    if (fallback) {
+      setDemoSession({
+        ...fallback.session,
+        token: fallback.token,
+        label: acc?.label || userId,
+      });
+      setDemoVerifyOpen(false);
+      setAnnouncement(`Signed in to preview demo as ${acc?.label || userId}`);
+      navigate(redirectPath || '/technical-demo?tab=console');
     } else {
       setAnnouncement('Unable to sign in. Check that admissions service is running.');
     }
@@ -311,6 +323,7 @@ export function App() {
           mode="signin"
           nextPath={safeNext}
           onAuthenticated={(p, nxt) => void handleCandidateAuthenticated(p, nxt)}
+          onDemoRoleLogin={(uid, nxt) => void loginDemoFixture(uid, nxt)}
           onNavigate={navigate}
         />
       )}
@@ -320,6 +333,7 @@ export function App() {
           mode="signup"
           nextPath={safeNext}
           onAuthenticated={(p, nxt) => void handleCandidateAuthenticated(p, nxt)}
+          onDemoRoleLogin={(uid, nxt) => void loginDemoFixture(uid, nxt)}
           onNavigate={navigate}
         />
       )}

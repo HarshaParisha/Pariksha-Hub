@@ -80,7 +80,8 @@ export async function createServiceDb(options: {
   }
 
   // Local isolated PostgreSQL engine per service via PGlite (memory:// + atomic tar snapshot on disk)
-  const baseDir = options.localDataDir || process.env.LOCAL_DATA_DIR || '.local-data';
+  const defaultLocalDir = process.env.VERCEL ? '/tmp/pariksha-local-data' : '.local-data';
+  const baseDir = options.localDataDir || process.env.LOCAL_DATA_DIR || defaultLocalDir;
   const dbDir = path.resolve(baseDir, 'pg', options.serviceName);
   fs.mkdirSync(dbDir, { recursive: true });
   const snapshotPath = path.join(dbDir, 'pgdata.tar');

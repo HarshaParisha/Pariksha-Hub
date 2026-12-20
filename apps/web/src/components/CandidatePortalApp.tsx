@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { BOARD_NAME, DEFAULT_EXAM_ID, DISTRICTS, EXAM_TITLE, PORTAL_NAME } from '@pariksha/contracts';
 import { apiFetch, formatIst } from '../api';
+import { isDemoBrowserToken } from '../demo-store';
 import type { ExamInfo } from '../types/exam';
 import type { CandidateProfile } from './AuthPages';
 import {
@@ -319,6 +320,13 @@ export function CandidatePortalApp({
         </nav>
 
         <main className="ph-portal-content">
+          {isDemoBrowserToken(session.token) && (
+            <div className="ph-alert ph-alert--warn" role="status">
+              <span>
+                Browser preview demo mode: using local fictional fixture data because the backend database is not connected in this hosted preview.
+              </span>
+            </div>
+          )}
           {notice && (
             <div className={`ph-alert ph-alert--${notice.kind}`} role="status">
               <span>{notice.text}</span>
