@@ -24,9 +24,20 @@ const REPO_ROOT = path.resolve(__dirname, '../../..');
 const PORT = Number(process.env.SIMULATORS_PORT || 4005);
 const WEBHOOK_SECRET = resolveRuntimeKey('WEBHOOK_HMAC_SECRET');
 const DEPT_SECRET = resolveRuntimeKey('DEPT_HMAC_SECRET');
-const getAdmissionsUrl = () => process.env.ADMISSIONS_URL || 'http://127.0.0.1:4001';
+const getRequestOrigin = (req?: express.Request): string => {
+  if (process.env.PUBLIC_ORIGIN) return process.env.PUBLIC_ORIGIN;
+  if (req) {
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    if (host) return `${proto}://${host}`;
+  }
+  return '';
+};
+const getAdmissionsUrl = (req?: express.Request) =>
+  process.env.ADMISSIONS_URL || getRequestOrigin(req) || 'http://127.0.0.1:4001';
 const getAllocationUrl = () => process.env.ALLOCATION_URL || 'http://127.0.0.1:4002';
-const getScoringUrl = () => process.env.SCORING_URL || 'http://127.0.0.1:4003';
+const getScoringUrl = (req?: express.Request) =>
+  process.env.SCORING_URL || getRequestOrigin(req) || 'http://127.0.0.1:4003';
 const getLocalInfraUrl = () => process.env.LOCAL_INFRA_URL || 'http://127.0.0.1:4090';
 
 const clock = createServiceClock();
@@ -260,7 +271,7 @@ app.post('/gateway/payments', async (req, res) => {
     status,
     capturedAt: clock.nowIso(),
     refundedPaise: 0,
-    callbackUrl: callbackUrl || buildServiceUrl(getAdmissionsUrl(), '/api/payments/webhook'),
+    callbackUrl: callbackUrl || buildServiceUrl(getAdmissionsUrl(req), '/api/payments/webhook'),
     refunds: [],
   };
   capturesByPurpose.set(purposeRef, capture);
@@ -584,7 +595,7 @@ app.post('/internal/department/recover', requireTestControls, async (req, res) =
     cursor?: number;
     token: string;
   };
-  const pullRes = await fetch(buildServiceUrl(getScoringUrl(), `/api/departments/${departmentId}/updates?cursor=${cursor}`), {
+  const pullRes = await fetch(buildServiceUrl(getScoringUrl(req), `/api/departments/${departmentId}/updates?cursor=${cursor}`), {
     headers: { authorization: `Bearer ${token}`, 'x-correlation-id': req.correlationId },
   });
   const data = (await pullRes.json()) as { updates?: DeptReceivedEvent[] };
@@ -660,9 +671,9 @@ app.get('/internal/demo/trace/:correlationId', requireTestControls, async (req, 
   const sysTok = signAuthToken({ userId: 'demo-trace-reader', role: 'SYSTEM' });
   const headers = { authorization: `Bearer ${sysTok}`, 'x-correlation-id': req.correlationId };
   const [adm, alloc, scr] = await Promise.all([
-    fetch(buildServiceUrl(getAdmissionsUrl(), `/api/trace/${encodeURIComponent(correlationId)}`), { headers }).then((r) => r.json()).catch(() => ({ traces: [] })),
+    fetch(buildServiceUrl(getAdmissionsUrl(req), `/api/trace/${encodeURIComponent(correlationId)}`), { headers }).then((r) => r.json()).catch(() => ({ traces: [] })),
     fetch(buildServiceUrl(getAllocationUrl(), `/api/trace/${encodeURIComponent(correlationId)}`), { headers }).then((r) => r.json()).catch(() => ({ traces: [] })),
-    fetch(buildServiceUrl(getScoringUrl(), `/api/trace/${encodeURIComponent(correlationId)}`), { headers }).then((r) => r.json()).catch(() => ({ traces: [] })),
+    fetch(buildServiceUrl(getScoringUrl(req), `/api/trace/${encodeURIComponent(correlationId)}`), { headers }).then((r) => r.json()).catch(() => ({ traces: [] })),
   ]);
   res.json({
     correlationId,
@@ -713,7 +724,7 @@ app.post('/internal/demo/scan-candidate', requireTestControls, async (req, res) 
   const batchId = `BATCH-DEMO-${candidateId}-${Date.now()}`;
 
   const h = { 'content-type': 'application/json', authorization: `Bearer ${hubTok}`, 'x-correlation-id': req.correlationId };
-  const b1 = await fetch(buildServiceUrl(getScoringUrl(), '/api/scans/batches'), {
+  const b1 = await fetch(buildServiceUrl(getScoringUrl(req), '/api/scans/batches'), {
     method: 'POST',
     headers: h,
     body: JSON.stringify({
@@ -729,7 +740,7 @@ app.post('/internal/demo/scan-candidate', requireTestControls, async (req, res) 
     res.status(b1.status).json(await b1.json());
     return;
   }
-  const b2 = await fetch(buildServiceUrl(getScoringUrl(), `/api/scans/batches/${batchId}/parts/0`), {
+  const b2 = await fetch(buildServiceUrl(getScoringUrl(req), `/api/scans/batches/${batchId}/parts/0`), {
     method: 'PUT',
     headers: h,
     body: JSON.stringify({ contentBase64: bundle.toString('base64'), sha256: sha }),
@@ -738,7 +749,7 @@ app.post('/internal/demo/scan-candidate', requireTestControls, async (req, res) 
     res.status(b2.status).json(await b2.json());
     return;
   }
-  const b3 = await fetch(buildServiceUrl(getScoringUrl(), `/api/scans/batches/${batchId}/commit`), {
+  const b3 = await fetch(buildServiceUrl(getScoringUrl(req), `/api/scans/batches/${batchId}/commit`), {
     method: 'POST',
     headers: h,
     body: JSON.stringify({}),
