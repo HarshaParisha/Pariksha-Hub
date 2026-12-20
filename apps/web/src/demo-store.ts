@@ -16,7 +16,6 @@ interface StoredDemoCandidate {
   userId: string;
   candidateId: string;
   email: string;
-  password: string;
   fullName: string;
   dateOfBirth: string;
   phone: string;
@@ -127,7 +126,6 @@ function buildInitialState(): BrowserDemoState {
         userId: 'cand-user-01',
         candidateId: 'CAND-1001',
         email: 'aarav.kulkarni@example.test',
-        password: 'demo',
         fullName: 'Aarav Kulkarni',
         dateOfBirth: '1999-04-12',
         phone: '9000010001',
@@ -158,7 +156,7 @@ function buildInitialState(): BrowserDemoState {
           purpose_ref: `FEE:${DEFAULT_EXAM_ID}:CAND-1001`,
           state: 'CAPTURED',
           amount_paise: EXAM_FEE_PAISE,
-          receipt_no: 'SSRB-RCPT-DEMO1001',
+          receipt_no: 'demo-receipt-one',
           captured_at: '2027-01-06T03:34:00.000Z',
           reconcile_note: 'Simulated payment confirmed once.',
         },
@@ -181,10 +179,10 @@ function buildInitialState(): BrowserDemoState {
             assignment_version: 1,
           },
           card: {
-            cardId: 'CARD-DEMO-1001',
+            cardId: 'demo-card-1',
             issuanceVersion: 1,
             photoVersion: 1,
-            qrToken: 'QR-DEMO1001AARAV7F9A',
+            qrToken: 'demo-qr-one',
             issuedAt,
             downloadReady: false,
           },
@@ -205,7 +203,7 @@ function buildInitialState(): BrowserDemoState {
           affectedQuestions: [5, 12],
           selectedPostId: 'POST-REV-01',
           selectedDepartmentId: 'DEPT-REV',
-          selectionToken: 'SEL-DEMO1001REV2',
+          selectionToken: 'demo-selection-one',
           timeline: [
             {
               revisionNumber: 2,
@@ -229,7 +227,6 @@ function buildInitialState(): BrowserDemoState {
         userId: 'cand-user-02',
         candidateId: 'CAND-1002',
         email: 'meera.deshmukh@example.test',
-        password: 'demo',
         fullName: 'Meera Deshmukh',
         dateOfBirth: '2000-08-21',
         phone: '9000010002',
@@ -278,7 +275,6 @@ function buildInitialState(): BrowserDemoState {
         userId: 'cand-user-03',
         candidateId: 'CAND-1003',
         email: 'karthik.rao@example.test',
-        password: 'demo',
         fullName: 'Karthik Rao',
         dateOfBirth: '1998-02-14',
         phone: '9000010003',
@@ -329,10 +325,10 @@ function buildInitialState(): BrowserDemoState {
             assignment_version: 1,
           },
           card: {
-            cardId: 'CARD-DEMO-1003',
+            cardId: 'demo-card-3',
             issuanceVersion: 1,
             photoVersion: 1,
-            qrToken: 'QR-DEMO1003KARTHIK4C',
+            qrToken: 'demo-qr-three',
             issuedAt,
             downloadReady: false,
           },
@@ -352,7 +348,7 @@ function buildInitialState(): BrowserDemoState {
           affectedQuestions: [],
           selectedPostId: 'POST-PWD-01',
           selectedDepartmentId: 'DEPT-PWD',
-          selectionToken: 'SEL-DEMO1003REV2',
+          selectionToken: 'demo-selection-three',
           timeline: [
             {
               revisionNumber: 2,
@@ -571,7 +567,6 @@ export function handleDemoFallback<T>(
       userId,
       candidateId,
       email,
-      password,
       fullName,
       dateOfBirth: '1999-01-01',
       phone: '',
