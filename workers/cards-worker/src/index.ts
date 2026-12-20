@@ -10,7 +10,7 @@ import {
   SHIFTS,
 } from '@pariksha/contracts';
 import { ServiceTelemetry } from '@pariksha/tracing';
-import { createBrokerClient, createObjectStoreClient } from '@pariksha/infra';
+import { createBrokerClient, createObjectStoreClient, getInternalServiceSecret } from '@pariksha/infra';
 
 const PORT = Number(process.env.CARDS_WORKER_PORT || 4006);
 const ALLOCATION_URL = process.env.ALLOCATION_URL || 'http://127.0.0.1:4002';
@@ -24,7 +24,10 @@ const objectStore = createObjectStoreClient();
 
 let jobsProcessed = 0;
 
-async function generateAdmitCardPdf(job: ReturnType<typeof CardGenerationJobPayloadV1.parse>): Promise<Buffer> {
+async function generateAdmitCardPdf(
+  job: ReturnType<typeof CardGenerationJobPayloadV1.parse>,
+  photoBytes: Buffer | null
+): Promise<Buffer> {
   const pdfDoc = await PDFDocument.create();
   const page = pdfDoc.addPage([595, 842]); // A4
   const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
@@ -37,6 +40,32 @@ async function generateAdmitCardPdf(job: ReturnType<typeof CardGenerationJobPayl
   page.drawText(BOARD_NAME.toUpperCase(), { x: 48, y: 780, size: 15, font: fontBold, color: navy });
   page.drawText(EXAM_TITLE, { x: 48, y: 760, size: 11, font: fontReg, color: muted });
   page.drawText('OFFICIAL ADMIT CARD', { x: 48, y: 730, size: 18, font: fontBold, color: ink });
+
+  // Candidate Photograph box (top-right, embeds real PNG/JPEG bytes from object storage when provided)
+  let photoEmbedded = false;
+  if (photoBytes && photoBytes.length >= 4) {
+    const isPng = photoBytes[0] === 0x89 && photoBytes[1] === 0x50 && photoBytes[2] === 0x4e && photoBytes[3] === 0x47;
+    const isJpg = photoBytes[0] === 0xff && photoBytes[1] === 0xd8;
+    try {
+      if (isPng) {
+        const img = await pdfDoc.embedPng(photoBytes);
+        page.drawImage(img, { x: 415, y: 690, width: 120, height: 120 });
+        photoEmbedded = true;
+      } else if (isJpg) {
+        const img = await pdfDoc.embedJpg(photoBytes);
+        page.drawImage(img, { x: 415, y: 690, width: 120, height: 120 });
+        photoEmbedded = true;
+      }
+    } catch {
+      photoEmbedded = false;
+    }
+  }
+  if (!photoEmbedded) {
+    page.drawRectangle({ x: 415, y: 695, width: 120, height: 110, borderColor: navy, borderWidth: 1, color: rgb(0.96, 0.97, 0.98) });
+    page.drawText('CANDIDATE PHOTO', { x: 428, y: 760, size: 9, font: fontBold, color: navy });
+    page.drawText(job.candidateId, { x: 432, y: 742, size: 9, font: fontReg, color: ink });
+    page.drawText(`Photo v${job.photoVersion}`, { x: 446, y: 724, size: 9, font: fontReg, color: muted });
+  }
 
   const shiftMeta = SHIFTS.find((s) => s.shiftId === job.shiftId);
   const lines: Array<[string, string]> = [
@@ -63,8 +92,8 @@ async function generateAdmitCardPdf(job: ReturnType<typeof CardGenerationJobPayl
   // Embed opaque QR code (contains only opaque qrToken, never personal fields)
   const qrPng = await QRCode.toBuffer(job.qrToken, { width: 150, margin: 1 });
   const qrImage = await pdfDoc.embedPng(qrPng);
-  page.drawImage(qrImage, { x: 410, y: 540, width: 130, height: 130 });
-  page.drawText('Scan to verify current validity', { x: 405, y: 522, size: 9, font: fontReg, color: muted });
+  page.drawImage(qrImage, { x: 410, y: 525, width: 130, height: 130 });
+  page.drawText('Scan to verify current validity', { x: 405, y: 508, size: 9, font: fontReg, color: muted });
 
   page.drawText('Note: Superseded cards become invalid on server verification.', {
     x: 48,
@@ -84,12 +113,13 @@ async function handleCardJob(envelope: { correlationId: string; payload: Record<
     await new Promise((r) => setTimeout(r, STEP_DELAY_MS));
   }
 
-  // Verify candidate photo exists in S3 if key present
+  let photoBytes: Buffer | null = null;
   if (job.photoObjectKey) {
-    await objectStore.headObject(job.photoObjectKey).catch(() => null);
+    const obj = await objectStore.getObject(job.photoObjectKey).catch(() => null);
+    photoBytes = obj?.body || null;
   }
 
-  const pdfBytes = await generateAdmitCardPdf(job);
+  const pdfBytes = await generateAdmitCardPdf(job, photoBytes);
   const pdfKey = `cards/${job.candidateId}/a${job.assignmentVersion}_p${job.photoVersion}_i${job.issuanceVersion}.pdf`;
   const stored = await objectStore.putObject(pdfKey, pdfBytes, 'application/pdf');
   const sha256 = crypto.createHash('sha256').update(pdfBytes).digest('hex');
@@ -99,6 +129,7 @@ async function handleCardJob(envelope: { correlationId: string; payload: Record<
     headers: {
       'content-type': 'application/json',
       'x-correlation-id': envelope.correlationId,
+      'x-internal-service-key': getInternalServiceSecret(),
     },
     body: JSON.stringify({
       jobId: job.jobId,

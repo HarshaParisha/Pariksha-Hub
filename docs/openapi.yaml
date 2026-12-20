@@ -229,16 +229,19 @@ paths:
         '200': { description: Card & allocation status }
   /api/cards/{candidateId}/download:
     get:
-      summary: Download issued admit card PDF behind ownership check
-      security: [{ BearerAuth: [] }]
+      summary: Download issued admit card PDF via short-lived scoped ?dl token or Bearer ownership check
       parameters:
         - name: candidateId
           in: path
           required: true
           schema: { type: string }
+        - name: dl
+          in: query
+          schema: { type: string }
       responses:
         '200': { description: PDF binary }
         '202': { description: Card generation still in progress }
+        '401': { description: Missing or expired download token }
         '403': { description: Forbidden }
   /api/public/verify/{qrToken}:
     get:
@@ -324,6 +327,19 @@ paths:
       security: [{ BearerAuth: [] }]
       responses:
         '200': { description: Gate readiness and hold reasons }
+  /api/publication/schedule:
+    post:
+      summary: Configure future scheduled release time and demo seed label (Publisher)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200': { description: Schedule persisted and propagated }
+  /api/publication/stage:
+    post:
+      summary: Freeze complete STAGED revision ahead of scheduled release without exposing marks (Publisher)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '201': { description: Staged revision snapshot frozen }
+        '409': { description: Blocked by completeness gate }
   /api/publication/release:
     post:
       summary: Freeze and publish complete numbered revision if all gates pass (Publisher)

@@ -58,13 +58,16 @@ flowchart LR
 4. **Payment & Refund Rules**:
    - One durable `purpose_ref` (`FEE:<examId>:<candidateId>` or `OBJ:<examId>:<candidateId>:<paperId>:Q<n>`) and server-derived `idempotency_key`. Unresolved (`PENDING` / `UNDER_REVIEW`) and `CAPTURED` purposes block new debit attempts (`409`). Contradictory gateway callback vs status query evidence places the purpose `UNDER_REVIEW` without authorising a second charge.
    - Verified full fee waivers (`fee_waivers`) are mutually exclusive with payment and never call the gateway.
+5. **Fictional Exam Calendar, Eligibility Rules & Reproducible Local Clock (`packages/contracts/src/constants.ts`)**:
+   - Because the assessment brief specifies the ₹500 fee, waiver existence, 30 districts, and 3-shift written OMR paper format without giving exam registration dates or age/waiver categories, `EXAM_SCHEDULE` defines one shared configuration: registration `05 Jan 2027 10:00 IST` to `25 Jan 2027 23:59 IST`, fee deadline `27 Jan 2027 23:59 IST`, written shifts `13–14 Feb 2027`, minimum age `18` as of `2027-01-01`, and approved waiver eligibility for SC/ST/PwBD/EWS applicants (fictional demo rules).
+   - `DEFAULT_DEMO_CLOCK_ISO = '2027-01-12T10:30:00+05:30'` keeps local and Compose evaluations inside the open registration window regardless of calendar review date while ticking forward in real time so server-stored review deadlines work accurately and reviewers can inject `Before opening` / `After closing` window checks.
    - Upheld objection refunds (`₹100`) use a separate `refund_idempotency_key` tied to the original capture + objection and enforce `SUM(refunds) <= capturedAmount`.
 5. **Dual Local/Compose Runtime**:
    - Docker is not installed on the local development host used for verification (`INFRA_MODE=local` runs real multi-process Node services + `@electric-sql/pglite` PostgreSQL + `local-infra` broker/cache/S3). Full `docker-compose.yml` + `docker/init-db.sql` for Postgres 16, Redis 7, RabbitMQ 3, and MinIO are included for Compose environments.
 
 ## 4. Scenario Verification Matrix
 
-All 18 scenarios run against the live multi-process cluster via `pnpm scenario:all` (or individually via `pnpm scenario <id>`).
+All 19 scenarios run against the live multi-process cluster via `pnpm scenario:all` (or individually via `pnpm scenario <id>`).
 
 | ID | Tier | Scenario | Gate / Invariant Verified | Status |
 |---:|---|---|---|---|
@@ -86,14 +89,15 @@ All 18 scenarios run against the live multi-process cluster via `pnpm scenario:a
 | 16 | Strong | Corrupt scan payload isolated inside mixed batch | Corrupt sheet quarantined (`CORRUPT`) without halting valid sheet | PASS |
 | 17 | Strong | Coexisting v1/v2 `ApplicationEligible` events & stale version rejection | Both schemas consumed; stale aggregate version logged in `stale_or_conflicting_events` | PASS |
 | 18 | Strong | Deleted merit projection rebuilt from durable publication history | `results_projection_db` wiped and replayed with identical `meritDigest` | PASS |
+| 19 | Required | Controlled-clock pre-release gate, staged correction & missing-key block | Drafts hidden from API/cache/depts before scheduled time; old Rev 1 preserved during Rev 2 hold; provisional key blocked at release time | PASS |
 
 ## 5. Known Limits
 
 - **SMS Silent Loss**: As modelled in Scenario 13, if an upstream SMS provider returns HTTP `202` acknowledgement and silently drops a message downstream, delivery to the handset cannot be proven from provider ack alone. ParikshaHub records `provider_ack_id` honestly, mitigates capacity caps via simulated WhatsApp fallback, and treats the authenticated portal as the source of truth.
 - **Simulated OMR & External Gateways**: Optical sheet recognition is simulated via embedded `SIMULATED_OMR_V1` payloads alongside binary sheet artifacts; payment, SMS/WhatsApp, and department receivers are local simulators.
-- **Docker Compose vs Local Host**: This workstation lacks Docker Desktop, so all runtime tests executed in `INFRA_MODE=local` (separate OS processes, isolated PGlite Postgres databases, and `local-infra` broker/cache/S3). The `docker-compose.yml` stack was validated by configuration review and TypeScript compilation, not executed against a Docker daemon on this machine.
-- **Single-Host Throughput**: Measured local load test (`docs/evidence/load-test-report.md`: 153 RPS cold at 16 concurrency, 207.1 RPS warm at 32 concurrency on a 12-core laptop) demonstrates local functional correctness rather than national 20-lakh/hour capacity.
+- **Docker Compose vs Local Host**: This workstation lacks Docker Desktop, so all runtime tests executed in `INFRA_MODE=local` (separate OS processes, isolated PGlite Postgres databases, and `local-infra` broker/cache/S3). The `docker-compose.yml` stack was validated by configuration review and TypeScript compilation, not executed against a Docker daemon on this machine. Note the crash-durability distinction: in local mode, `PGlite` snapshots to disk every 15s (`SIGKILL` loses up to 15s of local DB writes), whereas PostgreSQL commits WAL per transaction; RabbitMQ durable retry confirmation (`<queue>.retry` confirmed before `ack`) is verified by unit tests (`tests/unit/security-and-retry.test.ts`), not against a live RabbitMQ daemon on this host.
+- **Single-Host Throughput**: Measured local load test (`docs/evidence/load-test-report.md`: see latest measurements on a 12-core laptop) demonstrates local functional correctness rather than national 20-lakh/hour capacity.
 
 ## 6. Development Assistance Disclosure
 
-AI coding assistance (Antigravity / Gemini) was used during implementation to scaffold the TypeScript monorepo services, Drizzle/SQL migrations, React portal, scenario runner, and documentation. Every unit test, generated-action property invariant test, 18-scenario fault-injection suite, load test, and production frontend build was executed directly against the running codebase, with independent mathematical verification checks in Scenario 10 and the invariant suite verifying correctness rather than trusting generated code uninspected.
+AI coding assistance (Antigravity / Gemini) was used during implementation to scaffold the TypeScript monorepo services, Drizzle/SQL migrations, React portal, scenario runner, and documentation. Every unit test, generated-action property invariant test, 19-scenario fault-injection suite, load test, and production frontend build was executed directly against the running codebase, with independent mathematical verification checks in Scenario 10 and the invariant suite verifying correctness rather than trusting generated code uninspected.

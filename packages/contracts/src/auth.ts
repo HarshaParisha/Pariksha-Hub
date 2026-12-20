@@ -7,8 +7,38 @@ export interface AuthSession {
   candidateId?: string;
   hubId?: string;
   departmentId?: string;
+  sessionId?: string;
+  email?: string;
   issuedAt: number;
   expiresAt: number;
+}
+
+export async function hashPassword(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = await new Promise<Buffer>((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, (err, key) => {
+      if (err) reject(err);
+      else resolve(key);
+    });
+  });
+  return `scrypt$${salt}$${derived.toString('hex')}`;
+}
+
+export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
+  try {
+    const [scheme, salt, hexKey] = storedHash.split('$');
+    if (scheme !== 'scrypt' || !salt || !hexKey) return false;
+    const expected = Buffer.from(hexKey, 'hex');
+    const derived = await new Promise<Buffer>((resolve, reject) => {
+      crypto.scrypt(password, salt, expected.length, (err, key) => {
+        if (err) reject(err);
+        else resolve(key);
+      });
+    });
+    return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
 }
 
 function getSecret(): string {
@@ -72,6 +102,42 @@ export function verifyHmacPayload(payload: string, signature: string, secret: st
     const a = Buffer.from(signature, 'utf8');
     const b = Buffer.from(expected, 'utf8');
     return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+function getDownloadSecret(): string {
+  return process.env.DOWNLOAD_HMAC_SECRET || 'local-dev-download-hmac-key-change-me';
+}
+
+export function signScopedDownloadToken(candidateId: string, purpose: string, ttlSeconds = 120): string {
+  const expiresAt = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const body = Buffer.from(JSON.stringify({ candidateId, purpose, expiresAt }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', getDownloadSecret()).update(body).digest('base64url');
+  return `${body}.${sig}`;
+}
+
+export function verifyScopedDownloadToken(
+  token: string,
+  expectedCandidateId: string,
+  expectedPurpose: string
+): boolean {
+  try {
+    const [body, sig] = token.split('.');
+    if (!body || !sig) return false;
+    const expected = crypto.createHmac('sha256', getDownloadSecret()).update(body).digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as {
+      candidateId?: string;
+      purpose?: string;
+      expiresAt?: number;
+    };
+    if (parsed.candidateId !== expectedCandidateId || parsed.purpose !== expectedPurpose) return false;
+    if (typeof parsed.expiresAt !== 'number' || parsed.expiresAt < Math.floor(Date.now() / 1000)) return false;
+    return true;
   } catch {
     return false;
   }

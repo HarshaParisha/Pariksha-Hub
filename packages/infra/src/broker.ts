@@ -195,12 +195,20 @@ export class RabbitMqBrokerClient implements BrokerClient {
     await ch.assertExchange(EXCHANGE_NAME, 'topic', { durable: true });
     for (const [queue, keys] of Object.entries(QUEUE_BINDINGS)) {
       const dlq = `${queue}.dlq`;
+      const retryQueue = `${queue}.retry`;
       await ch.assertQueue(dlq, { durable: true });
       await ch.assertQueue(queue, {
         durable: true,
         arguments: {
           'x-dead-letter-exchange': '',
           'x-dead-letter-routing-key': dlq,
+        },
+      });
+      await ch.assertQueue(retryQueue, {
+        durable: true,
+        arguments: {
+          'x-dead-letter-exchange': '',
+          'x-dead-letter-routing-key': queue,
         },
       });
       for (const key of keys) {
@@ -232,6 +240,7 @@ export class RabbitMqBrokerClient implements BrokerClient {
   ): Promise<{ stop: () => Promise<void> }> {
     const conn = await this.ensureConn();
     const ch = await conn.createChannel();
+    const confirmCh = await this.ensurePubChannel();
     this.consumerChannels.push(ch);
     const prefetch = options.prefetch ?? 1;
     const maxRetries = options.maxRetries ?? 4;
@@ -259,18 +268,19 @@ export class RabbitMqBrokerClient implements BrokerClient {
       } catch {
         const headers = (raw.properties.headers || {}) as Record<string, unknown>;
         const retryCount = Number(headers['x-retry-count'] ?? 0);
-        if (retryCount + 1 >= maxRetries) {
-          ch.nack(raw, false, false); // routes to DLQ
-        } else {
-          // Republish with incremented retry count after brief delay
-          setTimeout(() => {
-            ch.sendToQueue(queue, raw.content, {
-              persistent: true,
-              headers: { ...headers, 'x-retry-count': retryCount + 1 },
-            });
-            ch.ack(raw);
-          }, options.retryDelayMs ?? 400);
-        }
+        await handleRabbitMqDeliveryFailure({
+          queue,
+          raw,
+          retryCount,
+          maxRetries,
+          retryDelayMs: options.retryDelayMs ?? 400,
+          publishRetryConfirmed: (retryQueue, content, properties) =>
+            new Promise<void>((resolve, reject) => {
+              confirmCh.sendToQueue(retryQueue, content, properties, (err) => (err ? reject(err) : resolve()));
+            }),
+          ack: (msg) => ch.ack(msg),
+          nack: (msg, requeue) => ch.nack(msg, false, requeue),
+        });
       }
     });
 
@@ -301,6 +311,41 @@ export class RabbitMqBrokerClient implements BrokerClient {
     }
     await this.pubChannel?.close().catch(() => undefined);
     await this.conn?.close().catch(() => undefined);
+  }
+}
+
+export async function handleRabbitMqDeliveryFailure<T extends { content: Buffer; properties: { headers?: Record<string, unknown> } }>(params: {
+  queue: string;
+  raw: T;
+  retryCount: number;
+  maxRetries: number;
+  retryDelayMs: number;
+  publishRetryConfirmed: (
+    retryQueue: string,
+    content: Buffer,
+    properties: { persistent: boolean; expiration: string; headers: Record<string, unknown> }
+  ) => Promise<void>;
+  ack: (msg: T) => void;
+  nack: (msg: T, requeue: boolean) => void;
+}): Promise<'dlq' | 'retried' | 'requeued'> {
+  if (params.retryCount + 1 >= params.maxRetries) {
+    params.nack(params.raw, false); // dead-lettered to <queue>.dlq
+    return 'dlq';
+  }
+  const delayMs = Math.max(50, params.retryDelayMs * (params.retryCount + 1));
+  try {
+    await params.publishRetryConfirmed(`${params.queue}.retry`, params.raw.content, {
+      persistent: true,
+      expiration: String(delayMs),
+      headers: { ...(params.raw.properties.headers || {}), 'x-retry-count': params.retryCount + 1 },
+    });
+    // Acknowledge ONLY after RabbitMQ publisher confirm proves durable retry persistence
+    params.ack(params.raw);
+    return 'retried';
+  } catch {
+    // Retry publish was not durably confirmed: requeue original delivery rather than acknowledging
+    params.nack(params.raw, true);
+    return 'requeued';
   }
 }
 

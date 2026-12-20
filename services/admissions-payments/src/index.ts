@@ -10,12 +10,18 @@ import {
   DEMO_ACCOUNTS,
   DISTRICTS,
   EXAM_FEE_PAISE,
+  EXAM_SCHEDULE,
+  EXAM_TITLE,
   OBJECTION_FEE_PAISE,
+  SHIFTS,
   formatError,
+  hashPassword,
   issueDemoToken,
+  signAuthToken,
   verifyHmacPayload,
+  verifyPassword,
 } from '@pariksha/contracts';
-import { createServiceClock } from '@pariksha/clock';
+import { createServiceClock, formatIst } from '@pariksha/clock';
 import { ServiceTelemetry, correlationMiddleware } from '@pariksha/tracing';
 import {
   OutboxRelay,
@@ -25,6 +31,7 @@ import {
   createServiceDb,
   enqueueOutbox,
   requireAuth,
+  requireDemoLogin,
   requireRole,
   requireTestControls,
   type SqlExecutor,
@@ -69,6 +76,174 @@ interface ApplicationRow {
   eligibility_source: 'PAYMENT' | 'WAIVER' | null;
   version: number;
   submitted_at: string;
+  reference_no?: string | null;
+  review_status?: 'UNDER_REVIEW' | 'ACCEPTED' | 'ACTION_REQUIRED';
+  review_started_at?: string | null;
+  review_deadline_at?: string | null;
+  review_completed_at?: string | null;
+  review_note?: string | null;
+}
+
+interface CandidateAccountRow {
+  user_id: string;
+  candidate_id: string;
+  email: string;
+  password_hash: string;
+  full_name: string;
+  date_of_birth: string;
+  phone: string;
+  address_line: string;
+  district_pref_1: string;
+  district_pref_2: string;
+  district_pref_3: string;
+  needs_ground_floor: boolean;
+  needs_scribe: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+function publicProfile(row: CandidateAccountRow) {
+  return {
+    userId: row.user_id,
+    candidateId: row.candidate_id,
+    email: row.email,
+    fullName: row.full_name,
+    dateOfBirth: row.date_of_birth,
+    phone: row.phone,
+    addressLine: row.address_line,
+    districtPreferences: [
+      row.district_pref_1 || '',
+      row.district_pref_2 || '',
+      row.district_pref_3 || '',
+    ],
+    needsGroundFloor: Boolean(row.needs_ground_floor),
+    needsScribe: Boolean(row.needs_scribe),
+    updatedAt: row.updated_at,
+  };
+}
+
+function setSessionCookie(res: express.Response, token: string) {
+  const secure = process.env.COOKIE_SECURE === 'true' ? '; Secure' : '';
+  res.setHeader(
+    'Set-Cookie',
+    `ph_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400${secure}`
+  );
+}
+
+function clearSessionCookie(res: express.Response) {
+  res.setHeader('Set-Cookie', 'ph_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');
+}
+
+async function createServerSession(account: CandidateAccountRow) {
+  const sessionId = `sid-${crypto.randomUUID()}`;
+  const expiresAtIso = new Date(Date.now() + 86_400_000).toISOString();
+  await db.query(
+    `INSERT INTO auth_sessions (session_id, user_id, role, candidate_id, expires_at)
+     VALUES ($1, $2, 'CANDIDATE', $3, $4)`,
+    [sessionId, account.user_id, account.candidate_id, expiresAtIso]
+  );
+  const token = signAuthToken({
+    userId: account.user_id,
+    role: 'CANDIDATE',
+    candidateId: account.candidate_id,
+    sessionId,
+    email: account.email,
+  });
+  return { sessionId, token };
+}
+
+async function assertSessionNotRevoked(req: express.Request, res: express.Response): Promise<boolean> {
+  const sid = req.session?.sessionId;
+  if (!sid) return true;
+  const r = await db.query<{ revoked_at: string | null; expires_at: string }>(
+    `SELECT revoked_at, expires_at FROM auth_sessions WHERE session_id = $1`,
+    [sid]
+  );
+  if (r.rows.length === 0 || r.rows[0].revoked_at) {
+    res.status(401).json(formatError('SESSION_REVOKED', 'Session has ended. Please sign in again.', req.correlationId));
+    return false;
+  }
+  if (new Date(r.rows[0].expires_at).getTime() < Date.now()) {
+    res.status(401).json(formatError('SESSION_EXPIRED', 'Session expired. Please sign in again.', req.correlationId));
+    return false;
+  }
+  return true;
+}
+
+function computeAgeYears(dob: string, refDate: Date): number {
+  const match = dob.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return -1;
+  const y = Number(match[1]);
+  const m = Number(match[2]) - 1;
+  const d = Number(match[3]);
+  const birth = new Date(Date.UTC(y, m, d));
+  if (Number.isNaN(birth.getTime())) return -1;
+  let age = refDate.getUTCFullYear() - birth.getUTCFullYear();
+  const monthDiff = refDate.getUTCMonth() - birth.getUTCMonth();
+  if (monthDiff < 0 || (monthDiff === 0 && refDate.getUTCDate() < birth.getUTCDate())) {
+    age -= 1;
+  }
+  return age;
+}
+
+function computeReviewMeta(appRow: ApplicationRow) {
+  const nowMs = clock.now().getTime();
+  const status = appRow.review_status || 'ACCEPTED';
+  const deadlineMs = appRow.review_deadline_at ? Date.parse(appRow.review_deadline_at) : null;
+  const remainingSeconds =
+    status === 'UNDER_REVIEW' && deadlineMs !== null && Number.isFinite(deadlineMs)
+      ? Math.max(0, Math.ceil((deadlineMs - nowMs) / 1000))
+      : 0;
+  return {
+    reviewStatus: status,
+    reviewDeadlineAt: appRow.review_deadline_at || null,
+    reviewRemainingSeconds: remainingSeconds,
+    serverNowIso: clock.nowIso(),
+    referenceNo: appRow.reference_no || appRow.candidate_id,
+    reviewNote: appRow.review_note || null,
+  };
+}
+
+async function reconcileApplicationReviewIfDue(appRow: ApplicationRow, exec: SqlExecutor = db): Promise<ApplicationRow> {
+  if (appRow.review_status !== 'UNDER_REVIEW' || !appRow.review_deadline_at) {
+    return appRow;
+  }
+  const deadlineMs = Date.parse(appRow.review_deadline_at);
+  if (!Number.isFinite(deadlineMs) || clock.now().getTime() < deadlineMs) {
+    return appRow;
+  }
+
+  const reasons: string[] = [];
+  if (!appRow.full_name || appRow.full_name.trim().length < 2) {
+    reasons.push('Full name is required.');
+  }
+  const age = computeAgeYears(appRow.date_of_birth, new Date(clock.now().getTime()));
+  if (age < 18) {
+    reasons.push('Candidate must be at least 18 years old on the exam date.');
+  }
+  const prefs = [appRow.pref_1, appRow.pref_2, appRow.pref_3];
+  if (new Set(prefs).size !== 3 || !prefs.every((p) => (DISTRICTS as readonly string[]).includes(p))) {
+    reasons.push('Three distinct valid district preferences are required.');
+  }
+  if (appRow.photo_version < 1) {
+    reasons.push('A photograph is required before fee payment.');
+  }
+
+  const nextReviewStatus = reasons.length === 0 ? 'ACCEPTED' : 'ACTION_REQUIRED';
+  const note =
+    reasons.length === 0
+      ? 'Application details passed validation and are accepted for fee payment.'
+      : reasons.join(' ');
+  const completedAt = clock.nowIso();
+
+  const updated = await exec.query<ApplicationRow>(
+    `UPDATE applications
+     SET review_status = $2, review_completed_at = $3, review_note = $4, updated_at = NOW()
+     WHERE candidate_id = $1 AND review_status = 'UNDER_REVIEW'
+     RETURNING *`,
+    [appRow.candidate_id, nextReviewStatus, completedAt, note]
+  );
+  return updated.rows[0] || appRow;
 }
 
 interface PaymentPurposeRow {
@@ -229,11 +404,11 @@ app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: 'admissions-payments' });
 });
 
-app.get('/api/auth/demo-accounts', (_req, res) => {
+app.get('/api/auth/demo-accounts', requireDemoLogin, (_req, res) => {
   res.json({ accounts: DEMO_ACCOUNTS });
 });
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', requireDemoLogin, (req, res) => {
   const userId = String(req.body?.userId || '');
   const issued = issueDemoToken(userId);
   if (!issued) {
@@ -241,6 +416,402 @@ app.post('/api/auth/login', (req, res) => {
     return;
   }
   res.json(issued);
+});
+
+const RegisterSchema = z.object({
+  email: z.string().trim().email(),
+  password: z.string().min(8, 'Password must be at least 8 characters long.'),
+  fullName: z.string().trim().min(2, 'Enter your full name.'),
+});
+
+app.post('/api/auth/register', async (req, res) => {
+  const parsed = RegisterSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json(formatError('VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid registration details.', req.correlationId));
+    return;
+  }
+  const email = parsed.data.email.toLowerCase();
+  const existing = await db.query<{ user_id: string }>(`SELECT user_id FROM candidate_accounts WHERE email = $1`, [email]);
+  if (existing.rows.length > 0) {
+    res.status(409).json(formatError('EMAIL_EXISTS', 'An account with this email address already exists. Please sign in.', req.correlationId));
+    return;
+  }
+
+  const userId = `usr-${crypto.randomUUID()}`;
+  const candidateId = `CAND-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const passwordHash = await hashPassword(parsed.data.password);
+
+  const inserted = await db.query<CandidateAccountRow>(
+    `INSERT INTO candidate_accounts (user_id, candidate_id, email, password_hash, full_name)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING *`,
+    [userId, candidateId, email, passwordHash, parsed.data.fullName]
+  );
+  const account = inserted.rows[0];
+  const { token, sessionId } = await createServerSession(account);
+  setSessionCookie(res, token);
+  res.status(201).json({
+    token,
+    session: {
+      userId: account.user_id,
+      role: 'CANDIDATE',
+      candidateId: account.candidate_id,
+      sessionId,
+      email: account.email,
+    },
+    profile: publicProfile(account),
+  });
+});
+
+const SignInSchema = z.object({
+  email: z.string().trim().email(),
+  password: z.string().min(1),
+});
+
+app.post('/api/auth/signin', async (req, res) => {
+  const parsed = SignInSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json(formatError('VALIDATION_ERROR', 'Enter a valid email address and password.', req.correlationId));
+    return;
+  }
+  const email = parsed.data.email.toLowerCase();
+  const found = await db.query<CandidateAccountRow>(`SELECT * FROM candidate_accounts WHERE email = $1`, [email]);
+  if (found.rows.length === 0) {
+    res.status(401).json(formatError('INVALID_CREDENTIALS', 'Invalid email or password.', req.correlationId));
+    return;
+  }
+  const account = found.rows[0];
+  const ok = await verifyPassword(parsed.data.password, account.password_hash);
+  if (!ok) {
+    res.status(401).json(formatError('INVALID_CREDENTIALS', 'Invalid email or password.', req.correlationId));
+    return;
+  }
+  const { token, sessionId } = await createServerSession(account);
+  setSessionCookie(res, token);
+  res.json({
+    token,
+    session: {
+      userId: account.user_id,
+      role: 'CANDIDATE',
+      candidateId: account.candidate_id,
+      sessionId,
+      email: account.email,
+    },
+    profile: publicProfile(account),
+  });
+});
+
+app.post('/api/auth/signout', requireAuth, async (req, res) => {
+  if (req.session?.sessionId) {
+    await db.query(`UPDATE auth_sessions SET revoked_at = NOW() WHERE session_id = $1`, [req.session.sessionId]);
+  }
+  clearSessionCookie(res);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', requireAuth, async (req, res) => {
+  if (!(await assertSessionNotRevoked(req, res))) return;
+  if (req.session!.role === 'CANDIDATE') {
+    const accRes = await db.query<CandidateAccountRow>(
+      `SELECT * FROM candidate_accounts WHERE user_id = $1`,
+      [req.session!.userId]
+    );
+    if (accRes.rows.length > 0) {
+      res.json({ session: req.session, profile: publicProfile(accRes.rows[0]) });
+      return;
+    }
+  }
+  res.json({ session: req.session, profile: null });
+});
+
+function getRegistrationWindowStatus(nowMs: number): {
+  state: 'OPEN' | 'OPENING_SOON' | 'CLOSED';
+  label: string;
+  opensAtMs: number;
+  closesAtMs: number;
+  feeDeadlineMs: number;
+} {
+  const opensAtMs = Date.parse(EXAM_SCHEDULE.registrationOpensAt);
+  const closesAtMs = Date.parse(EXAM_SCHEDULE.registrationClosesAt);
+  const feeDeadlineMs = Date.parse(EXAM_SCHEDULE.feeDeadlineAt);
+  if (nowMs < opensAtMs) {
+    return { state: 'OPENING_SOON', label: 'Opening soon', opensAtMs, closesAtMs, feeDeadlineMs };
+  }
+  if (nowMs > closesAtMs) {
+    return { state: 'CLOSED', label: 'Registration closed', opensAtMs, closesAtMs, feeDeadlineMs };
+  }
+  return { state: 'OPEN', label: 'Registration open', opensAtMs, closesAtMs, feeDeadlineMs };
+}
+
+app.get('/api/exams', async (_req, res) => {
+  await clock.sync?.(true);
+  const nowMs = clock.now().getTime();
+  const win = getRegistrationWindowStatus(nowMs);
+  const serverNowIso = new Date(nowMs).toISOString();
+  const serverNowIst = formatIst(serverNowIso);
+
+  const notices: Array<{ date: string; title: string; detail: string }> = [
+    {
+      date: formatIst(EXAM_SCHEDULE.registrationOpensAt),
+      title: 'Notification and online registration window',
+      detail: `Registration for ${EXAM_SCHEDULE.title} runs from ${formatIst(EXAM_SCHEDULE.registrationOpensAt)} to ${formatIst(EXAM_SCHEDULE.registrationClosesAt)}.`,
+    },
+    {
+      date: formatIst(EXAM_SCHEDULE.registrationOpensAt),
+      title: 'Examination schedule and fee payment deadline',
+      detail: `Fee payment closes on ${formatIst(EXAM_SCHEDULE.feeDeadlineAt)}. Offline written OMR examination across 3 shifts on ${EXAM_SCHEDULE.examWindowSummary}.`,
+    },
+  ];
+  if (win.state === 'CLOSED') {
+    notices.unshift({
+      date: formatIst(EXAM_SCHEDULE.registrationClosesAt),
+      title: 'Application window closed',
+      detail: `New applications closed on ${formatIst(EXAM_SCHEDULE.registrationClosesAt)}. Pending payment reconciliations and board seat allocation continue as scheduled.`,
+    });
+  }
+
+  res.json({
+    serverNowIso,
+    serverNowIst,
+    exams: [
+      {
+        ...EXAM_SCHEDULE,
+        registrationState: win.state,
+        registrationLabel: win.label,
+        registrationOpensIst: formatIst(EXAM_SCHEDULE.registrationOpensAt),
+        registrationClosesIst: formatIst(EXAM_SCHEDULE.registrationClosesAt),
+        feeDeadlineIst: formatIst(EXAM_SCHEDULE.feeDeadlineAt),
+        shifts: SHIFTS,
+        districts: DISTRICTS,
+        notices,
+        isSimulatedDemo: true,
+        reviewDurationSeconds: 30,
+      },
+    ],
+  });
+});
+
+app.get('/api/profile', requireAuth, requireRole('CANDIDATE'), async (req, res) => {
+  if (!(await assertSessionNotRevoked(req, res))) return;
+  const accRes = await db.query<CandidateAccountRow>(
+    `SELECT * FROM candidate_accounts WHERE user_id = $1`,
+    [req.session!.userId]
+  );
+  if (accRes.rows.length === 0) {
+    res.status(404).json(formatError('PROFILE_NOT_FOUND', 'Candidate profile not found for this account.', req.correlationId));
+    return;
+  }
+  res.json({ profile: publicProfile(accRes.rows[0]) });
+});
+
+const ProfileUpdateSchema = z.object({
+  fullName: z.string().trim().min(2, 'Full name must be at least 2 characters.'),
+  dateOfBirth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD date format.'),
+  phone: z.string().trim().max(20).default(''),
+  addressLine: z.string().trim().max(240).default(''),
+  districtPreferences: z.tuple([z.string(), z.string(), z.string()]),
+  needsGroundFloor: z.boolean().default(false),
+  needsScribe: z.boolean().default(false),
+});
+
+app.put('/api/profile', requireAuth, requireRole('CANDIDATE'), async (req, res) => {
+  if (!(await assertSessionNotRevoked(req, res))) return;
+  const parsed = ProfileUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json(formatError('VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid profile details.', req.correlationId));
+    return;
+  }
+  const input = parsed.data;
+  if (new Set(input.districtPreferences).size !== 3 || !input.districtPreferences.every((d) => (DISTRICTS as readonly string[]).includes(d))) {
+    res.status(400).json(formatError('INVALID_PREFERENCES', 'Choose three distinct valid Saptagiri districts.', req.correlationId));
+    return;
+  }
+  const updated = await db.query<CandidateAccountRow>(
+    `UPDATE candidate_accounts
+     SET full_name = $2, date_of_birth = $3, phone = $4, address_line = $5,
+         district_pref_1 = $6, district_pref_2 = $7, district_pref_3 = $8,
+         needs_ground_floor = $9, needs_scribe = $10, updated_at = NOW()
+     WHERE user_id = $1
+     RETURNING *`,
+    [
+      req.session!.userId,
+      input.fullName,
+      input.dateOfBirth,
+      input.phone,
+      input.addressLine,
+      input.districtPreferences[0],
+      input.districtPreferences[1],
+      input.districtPreferences[2],
+      input.needsGroundFloor,
+      input.needsScribe,
+    ]
+  );
+  if (updated.rows.length === 0) {
+    res.status(404).json(formatError('PROFILE_NOT_FOUND', 'Candidate profile not found.', req.correlationId));
+    return;
+  }
+  res.json({ profile: publicProfile(updated.rows[0]) });
+});
+
+const SubmitApplicationSchema = z.object({
+  examId: z.string().default(DEFAULT_EXAM_ID),
+  fullName: z.string().trim().min(2),
+  dateOfBirth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  districtPreferences: z.tuple([z.string(), z.string(), z.string()]),
+  needsGroundFloor: z.boolean().default(false),
+  needsScribe: z.boolean().default(false),
+  photoBase64: z.string().optional(),
+  photoContentType: z.string().optional(),
+});
+
+app.post('/api/applications/submit', requireAuth, requireRole('CANDIDATE'), async (req, res) => {
+  if (!(await assertSessionNotRevoked(req, res))) return;
+  await clock.sync?.(true);
+  const parsed = SubmitApplicationSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json(formatError('VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid application details.', req.correlationId));
+    return;
+  }
+  const input = parsed.data;
+  const candidateId = req.session!.candidateId!;
+  const uniquePrefs = new Set(input.districtPreferences);
+  if (uniquePrefs.size !== 3 || !input.districtPreferences.every((d) => (DISTRICTS as readonly string[]).includes(d))) {
+    res.status(400).json(formatError('INVALID_PREFERENCES', 'Choose three distinct valid Saptagiri districts.', req.correlationId));
+    return;
+  }
+
+  // Prevent duplicate submission atomically per candidate
+  const existingCheck = await db.query<ApplicationRow>(
+    `SELECT * FROM applications WHERE candidate_id = $1`,
+    [candidateId]
+  );
+  if (existingCheck.rows.length > 0) {
+    const reconciled = await reconcileApplicationReviewIfDue(existingCheck.rows[0]);
+    res.status(200).json({
+      duplicate: true,
+      application: reconciled,
+      review: computeReviewMeta(reconciled),
+      message: 'Your application has already been submitted.',
+    });
+    return;
+  }
+
+  // Reject new candidate applications outside the configured registration window
+  const nowMs = clock.now().getTime();
+  const win = getRegistrationWindowStatus(nowMs);
+  if (win.state === 'OPENING_SOON') {
+    res.status(403).json(
+      formatError(
+        'REGISTRATION_NOT_OPEN',
+        `Registration opens on ${formatIst(EXAM_SCHEDULE.registrationOpensAt)}.`,
+        req.correlationId,
+        { serverNowIso: new Date(nowMs).toISOString(), opensAt: EXAM_SCHEDULE.registrationOpensAt }
+      )
+    );
+    return;
+  }
+  if (win.state === 'CLOSED') {
+    res.status(403).json(
+      formatError(
+        'REGISTRATION_CLOSED',
+        `Registration closed on ${formatIst(EXAM_SCHEDULE.registrationClosesAt)}. Applications cannot be submitted outside the allowed window.`,
+        req.correlationId,
+        { serverNowIso: new Date(nowMs).toISOString(), closesAt: EXAM_SCHEDULE.registrationClosesAt }
+      )
+    );
+    return;
+  }
+
+  // Validate minimum age early (consistent with eligibility rules)
+  const ageAtRef = computeAgeYears(input.dateOfBirth, new Date(EXAM_SCHEDULE.eligibilityRules.ageReferenceDate));
+  if (ageAtRef < EXAM_SCHEDULE.eligibilityRules.minimumAgeYears) {
+    res.status(400).json(
+      formatError(
+        'ELIGIBILITY_AGE',
+        `Applicants must be at least ${EXAM_SCHEDULE.eligibilityRules.minimumAgeYears} years old as of ${EXAM_SCHEDULE.eligibilityRules.ageReferenceDate} (demo eligibility rule).`,
+        req.correlationId
+      )
+    );
+    return;
+  }
+
+  const submittedAt = new Date(nowMs).toISOString();
+  const deadlineAt = new Date(nowMs + 30_000).toISOString();
+  const referenceNo = `SSRB-2026-${crypto.createHash('sha256').update(`${candidateId}:${input.examId}`).digest('hex').slice(0, 8).toUpperCase()}`;
+
+  const photoBuf = input.photoBase64
+    ? Buffer.from(input.photoBase64, 'base64')
+    : makeDefaultPhotoBytes(candidateId, 1);
+  if (photoBuf.length > 2 * 1024 * 1024) {
+    res.status(413).json(formatError('FILE_TOO_LARGE', 'Photograph must be 2 MB or smaller.', req.correlationId));
+    return;
+  }
+  const photoContentType = input.photoContentType || 'image/svg+xml';
+  const objectKey = `photos/${candidateId}/v1.bin`;
+  const stored = await objectStore.putObject(objectKey, photoBuf, photoContentType);
+
+  const inserted = await db.transaction(async (tx) => {
+    const r = await tx.query<ApplicationRow>(
+      `INSERT INTO applications (
+        candidate_id, user_id, exam_id, full_name, date_of_birth,
+        pref_1, pref_2, pref_3, needs_ground_floor, needs_scribe,
+        photo_version, photo_object_key, photo_sha256,
+        submitted_at, reference_no, review_status, review_started_at, review_deadline_at, review_note
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12,$13,$14,'UNDER_REVIEW',$13,$15,$16)
+      ON CONFLICT (candidate_id) DO NOTHING
+      RETURNING *`,
+      [
+        candidateId,
+        req.session!.userId,
+        input.examId,
+        input.fullName,
+        input.dateOfBirth,
+        input.districtPreferences[0],
+        input.districtPreferences[1],
+        input.districtPreferences[2],
+        input.needsGroundFloor,
+        input.needsScribe,
+        objectKey,
+        stored.sha256,
+        submittedAt,
+        referenceNo,
+        deadlineAt,
+        'Application received. Simulated verification review is in progress.',
+      ]
+    );
+    if (r.rows.length > 0) {
+      return { row: r.rows[0], duplicate: false };
+    }
+    const existing = await tx.query<ApplicationRow>(`SELECT * FROM applications WHERE candidate_id = $1`, [candidateId]);
+    return { row: existing.rows[0], duplicate: true };
+  });
+
+  // Also keep candidate profile synced with latest submitted details
+  await db.query(
+    `UPDATE candidate_accounts
+     SET full_name = $2, date_of_birth = $3, district_pref_1 = $4, district_pref_2 = $5, district_pref_3 = $6,
+         needs_ground_floor = $7, needs_scribe = $8, updated_at = NOW()
+     WHERE user_id = $1`,
+    [
+      req.session!.userId,
+      input.fullName,
+      input.dateOfBirth,
+      input.districtPreferences[0],
+      input.districtPreferences[1],
+      input.districtPreferences[2],
+      input.needsGroundFloor,
+      input.needsScribe,
+    ]
+  );
+
+  res.status(inserted.duplicate ? 200 : 201).json({
+    duplicate: inserted.duplicate,
+    application: inserted.row,
+    review: computeReviewMeta(inserted.row),
+    message: inserted.duplicate
+      ? 'Your application has already been submitted.'
+      : 'Application submitted. Simulated review has started.',
+  });
 });
 
 const ApplicationInputSchema = z.object({
@@ -363,7 +934,8 @@ app.get(
       res.status(404).json(formatError('NOT_FOUND', 'Application not found', req.correlationId));
       return;
     }
-    const application = appRes.rows[0];
+    await clock.sync?.(true);
+    const application = await reconcileApplicationReviewIfDue(appRes.rows[0]);
     const purposeRef = `FEE:${application.exam_id}:${candidateId}`;
     const purposeRes = await db.query<PaymentPurposeRow>(`SELECT * FROM payment_purposes WHERE purpose_ref = $1`, [
       purposeRef,
@@ -391,6 +963,7 @@ app.get(
 
     res.json({
       application,
+      review: computeReviewMeta(application),
       payment: purposeRes.rows[0] || null,
       waiver: waiverRes.rows[0] || null,
     });
@@ -588,7 +1161,7 @@ app.post(
   requireAuth,
   requireRole('CANDIDATE', 'SYSTEM'),
   async (req, res) => {
-    await clock.sync?.();
+    await clock.sync?.(true);
     const candidateId = String(req.params.candidateId);
     if (req.session!.role === 'CANDIDATE' && req.session!.candidateId !== candidateId) {
       res.status(403).json(formatError('FORBIDDEN', 'Cannot initiate payment for another candidate', req.correlationId));
@@ -602,7 +1175,39 @@ app.post(
       if (appRes.rows.length === 0) {
         return { error: { status: 404, code: 'NOT_FOUND', message: 'Application not found' } };
       }
-      const application = appRes.rows[0];
+      const application = await reconcileApplicationReviewIfDue(appRes.rows[0], tx);
+      if (application.review_status === 'UNDER_REVIEW') {
+        const meta = computeReviewMeta(application);
+        return {
+          error: {
+            status: 409,
+            code: 'REVIEW_PENDING',
+            message: `Your application is still under review (${meta.reviewRemainingSeconds}s remaining). Fee payment opens once review completes.`,
+            details: meta,
+          },
+        };
+      }
+      if (application.review_status === 'ACTION_REQUIRED') {
+        return {
+          error: {
+            status: 409,
+            code: 'REVIEW_ACTION_REQUIRED',
+            message: application.review_note || 'Please correct your application details before paying the fee.',
+          },
+        };
+      }
+      if (req.session!.role === 'CANDIDATE') {
+        const feeWin = getRegistrationWindowStatus(clock.now().getTime());
+        if (clock.now().getTime() > feeWin.feeDeadlineMs) {
+          return {
+            error: {
+              status: 403,
+              code: 'FEE_WINDOW_CLOSED',
+              message: `Fee payment closed on ${formatIst(EXAM_SCHEDULE.feeDeadlineAt)}.`,
+            },
+          };
+        }
+      }
       if (application.photo_version < 1) {
         return {
           error: {
@@ -958,7 +1563,7 @@ const ObjectionSchema = z.object({
   provisionalKeyVersion: z.number().int().min(1),
   suggestedAnswer: z.string().min(1),
   rationale: z.string().min(3),
-  closingAt: z.string().default('2026-12-25T17:00:00+05:30'),
+  closingAt: z.string().default('2027-02-28T17:00:00+05:30'),
 });
 
 app.post('/api/objections', requireAuth, requireRole('CANDIDATE', 'SYSTEM'), async (req, res) => {
@@ -1214,6 +1819,8 @@ app.get('/api/trace/:correlationId', requireAuth, async (req, res) => {
 
 app.post('/internal/test/reset', requireTestControls, async (_req, res) => {
   await db.transaction(async (tx) => {
+    await tx.query(`DELETE FROM auth_sessions`);
+    await tx.query(`DELETE FROM candidate_accounts`);
     await tx.query(`DELETE FROM objections`);
     await tx.query(`DELETE FROM fee_waivers`);
     await tx.query(`DELETE FROM payment_evidence`);

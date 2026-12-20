@@ -231,8 +231,10 @@ async function runScenario(id: number, cluster: ClusterManager): Promise<Scenari
           const cb1 = await reqJson(`${SIMULATORS_URL}/internal/gateway/deliver-callback`, 'POST', { purposeRef });
           assertCheck(assertions, 'callback_1_accepted', cb1.ok, `Status ${cb1.status}`);
 
-          // Advance controlled clock by 1 hour and deliver duplicate callback #2
-          await reqJson(`${INFRA_URL}/internal/clock/advance`, 'POST', { ms: 3600_000 });
+          // Advance controlled clock by 1 hour (in local mode) and deliver duplicate callback #2
+          if (!cluster.isComposeMode) {
+            await reqJson(`${INFRA_URL}/internal/clock/advance`, 'POST', { ms: 3600_000 });
+          }
           const cbEventId = String((cb1.data as { callbackEventId: string }).callbackEventId);
           await reqJson(`${SIMULATORS_URL}/internal/gateway/deliver-callback`, 'POST', {
             purposeRef,
@@ -1072,6 +1074,123 @@ async function runScenario(id: number, cluster: ClusterManager): Promise<Scenari
         }
       );
 
+    case 19:
+      return wrap(
+        'Controlled-clock pre-release gate blocks drafts, holds old correction, and blocks incomplete keys at release time',
+        'REQUIRED',
+        1919,
+        'Future scheduledReleaseAt before/after clock advance + missing final key at scheduled time',
+        async () => {
+          correlationIds.push('corr-s19-prerelease');
+          if (cluster.isComposeMode) {
+            throw new Error('Scenario 19 requires controlled clock (run in local mode without COMPOSE_MODE=true)');
+          }
+
+          // Start controlled clock at 19 Dec 2026 10:00 IST
+          await reqJson(`${INFRA_URL}/internal/clock/set`, 'POST', { fixedIso: '2026-12-19T10:00:00+05:30' });
+
+          const cands = [
+            { id: 'CAND-S19-1', shift: 'SHIFT-1', paper: 'PAPER-S1', dob: '1999-01-01', ans: buildCandidateAnswers(0, [5]) },
+            { id: 'CAND-S19-2', shift: 'SHIFT-2', paper: 'PAPER-S2', dob: '1999-02-01', ans: buildCandidateAnswers(1, [2]) },
+          ];
+          cands[0].ans[4] = 'B'; // Q5 marked B
+
+          await reqJson(`${SCORING_URL}/api/scoring/roster`, 'POST', { candidates: cands.map((c) => ({ candidateId: c.id, fullName: c.id, dateOfBirth: c.dob })) }, token);
+          await reqJson(`${SCORING_URL}/api/keys`, 'POST', { paperId: 'PAPER-S1', stage: 'FINAL', items: buildKeyItems(), reason: 'Final S1' }, token);
+          await reqJson(`${SCORING_URL}/api/keys`, 'POST', { paperId: 'PAPER-S2', stage: 'FINAL', items: buildKeyItems(), reason: 'Final S2' }, token);
+
+          const bundleItems = [];
+          for (const c of cands) {
+            const g = (await reqJson<{ contentBase64: string }>(`${SIMULATORS_URL}/internal/scans/generate-sheet`, 'POST', { candidateId: c.id, shiftId: c.shift, paperId: c.paper, answers: c.ans })).data;
+            bundleItems.push({ candidateId: c.id, shiftId: c.shift, paperId: c.paper, contentBase64: g.contentBase64 });
+          }
+          const bundle = Buffer.from(JSON.stringify(bundleItems), 'utf8');
+          const sha = crypto.createHash('sha256').update(bundle).digest('hex');
+          await reqJson(`${SCORING_URL}/api/scans/batches`, 'POST', { batchId: 'BATCH-S19', hubId: 'HUB-01', declaredSize: bundle.length, declaredSha256: sha, totalParts: 1, manifest: [] }, token);
+          await reqJson(`${SCORING_URL}/api/scans/batches/BATCH-S19/parts/0`, 'PUT', { contentBase64: bundle.toString('base64'), sha256: sha }, token);
+          await reqJson(`${SCORING_URL}/api/scans/batches/BATCH-S19/commit`, 'POST', {}, token);
+
+          await waitUntil(async () => {
+            const g = (await reqJson<{ ready: boolean }>(`${SCORING_URL}/api/publication/gate`, 'GET', undefined, token)).data;
+            return g.ready;
+          });
+
+          // 1. Stage complete Revision 1 scheduled in the future (20 Dec 2026 17:00 IST)
+          const rev1Schedule = '2026-12-20T17:00:00+05:30';
+          const staged1 = (await reqJson<{ revisionNumber: number; meritDigest: string }>(
+            `${SCORING_URL}/api/publication/stage`,
+            'POST',
+            { reason: 'Scheduled Revision 1', scheduledReleaseAt: rev1Schedule },
+            token
+          )).data;
+
+          // Wait for schedule projection update
+          await waitUntil(async () => {
+            const st = (await reqJson<{ scheduledReleaseAt: string | null }>(`${RESULTS_URL}/api/results/status`)).data;
+            return st.scheduledReleaseAt === rev1Schedule;
+          });
+
+          // 2. Before scheduled time: candidate, department, status & repeated cache checks must NOT expose draft
+          const earlyRelease = await reqJson<{ error?: { code: string } }>(`${SCORING_URL}/api/publication/release`, 'POST', { reason: 'Premature release' }, token);
+          assertCheck(assertions, 'release_blocked_before_time', earlyRelease.status === 409, `status=${earlyRelease.status}`);
+
+          const candToken1 = sysToken('CANDIDATE', { candidateId: 'CAND-S19-1' });
+          const deptToken = sysToken('DEPARTMENT', { departmentId: 'DEPT-REV' });
+          const candBefore1 = await reqJson(`${RESULTS_URL}/api/results/candidate/CAND-S19-1`, 'GET', undefined, candToken1);
+          const candBefore2 = await reqJson(`${RESULTS_URL}/api/results/candidate/CAND-S19-1`, 'GET', undefined, candToken1);
+          const deptBefore = (await reqJson<{ updates: unknown[] }>(`${SCORING_URL}/api/departments/DEPT-REV/updates?cursor=0`, 'GET', undefined, deptToken)).data;
+          const statusBefore = (await reqJson<{ published: boolean; scheduledReleaseAt: string | null }>(`${RESULTS_URL}/api/results/status`)).data;
+
+          assertCheck(assertions, 'candidate_blocked_before_release', candBefore1.status === 404 && candBefore2.status === 404, `s1=${candBefore1.status}, s2=${candBefore2.status}`);
+          assertCheck(assertions, 'department_empty_before_release', deptBefore.updates.length === 0, `updates=${deptBefore.updates.length}`);
+          assertCheck(assertions, 'status_unpublished_with_schedule', statusBefore.published === false && statusBefore.scheduledReleaseAt === rev1Schedule, JSON.stringify(statusBefore));
+
+          // 3. Advance clock past scheduled time -> release exact complete Revision 1
+          await reqJson(`${INFRA_URL}/internal/clock/set`, 'POST', { fixedIso: '2026-12-20T17:05:00+05:30' });
+          const rel1 = await reqJson<{ revisionNumber: number; meritDigest: string }>(`${SCORING_URL}/api/publication/release`, 'POST', { reason: 'Scheduled Revision 1 released' }, token);
+          assertCheck(assertions, 'released_exact_staged_revision', rel1.status === 201 && rel1.data.meritDigest === staged1.meritDigest, JSON.stringify(rel1.data));
+
+          await waitUntil(async () => (await reqJson<{ currentRevisionNumber?: number }>(`${RESULTS_URL}/api/results/status`)).data.currentRevisionNumber === 1);
+          const candAtRelease = await reqJson<{ revisionNumber: number; rawMarks: number }>(`${RESULTS_URL}/api/results/candidate/CAND-S19-1`, 'GET', undefined, candToken1);
+          const deptAtRelease = (await reqJson<{ updates: Array<{ revisionNumber: number }> }>(`${SCORING_URL}/api/departments/DEPT-REV/updates?cursor=0`, 'GET', undefined, deptToken)).data;
+          assertCheck(assertions, 'candidate_and_dept_see_rev1', candAtRelease.ok && candAtRelease.data.revisionNumber === 1 && deptAtRelease.updates.length === 1, JSON.stringify({ cand: candAtRelease.data, deptCount: deptAtRelease.updates.length }));
+
+          // 4. Stage Revision 2 correction for future (21 Dec 2026 17:00 IST) -> Rev 1 must stay visible until Rev 2 release
+          await reqJson(`${SCORING_URL}/api/keys`, 'POST', { paperId: 'PAPER-S1', stage: 'FINAL', items: buildKeyItems({ 5: { correctChoices: ['B'] } }), reason: 'Q5->B' }, token);
+          await waitUntil(async () => (await reqJson<{ ready: boolean }>(`${SCORING_URL}/api/publication/gate`, 'GET', undefined, token)).data.ready);
+
+          const rev2Schedule = '2026-12-21T17:00:00+05:30';
+          await reqJson(`${SCORING_URL}/api/publication/stage`, 'POST', { reason: 'Scheduled Revision 2', scheduledReleaseAt: rev2Schedule }, token);
+
+          // Warm cache and re-check while Rev 2 is staged in future
+          const candDuringRev2Hold = await reqJson<{ revisionNumber: number }>(`${RESULTS_URL}/api/results/candidate/CAND-S19-1`, 'GET', undefined, candToken1);
+          const deptDuringRev2Hold = (await reqJson<{ updates: Array<{ revisionNumber: number }> }>(`${SCORING_URL}/api/departments/DEPT-REV/updates?cursor=0`, 'GET', undefined, deptToken)).data;
+          assertCheck(assertions, 'old_rev1_remains_visible_during_rev2_hold', candDuringRev2Hold.data.revisionNumber === 1 && deptDuringRev2Hold.updates.every((u) => u.revisionNumber === 1), `rev=${candDuringRev2Hold.data.revisionNumber}`);
+
+          // 5. Missing FINAL key at or after scheduled time still blocks publication!
+          await reqJson(`${SCORING_URL}/api/keys`, 'POST', { paperId: 'PAPER-S1', stage: 'PROVISIONAL', items: buildKeyItems({ 5: { correctChoices: ['B'] } }), reason: 'Unfinalised key' }, token);
+          await reqJson(`${INFRA_URL}/internal/clock/set`, 'POST', { fixedIso: '2026-12-21T17:10:00+05:30' });
+
+          const blockedAtTime = await reqJson<{ error?: { details?: { holdReasons?: string[] } } }>(`${SCORING_URL}/api/publication/release`, 'POST', { reason: 'Attempt with provisional key at release time' }, token);
+          assertCheck(assertions, 'scheduled_time_still_blocks_without_final_key', blockedAtTime.status === 409, `status=${blockedAtTime.status}`);
+
+          const candStillRev1 = await reqJson<{ revisionNumber: number }>(`${RESULTS_URL}/api/results/candidate/CAND-S19-1`, 'GET', undefined, candToken1);
+          assertCheck(assertions, 'old_rev1_preserved_after_blocked_attempt', candStillRev1.data.revisionNumber === 1, `rev=${candStillRev1.data.revisionNumber}`);
+
+          // Finalise key, wait for rescore, release Rev 2 cleanly
+          await reqJson(`${SCORING_URL}/api/keys`, 'POST', { paperId: 'PAPER-S1', stage: 'FINAL', items: buildKeyItems({ 5: { correctChoices: ['B'] } }), reason: 'Final key v4' }, token);
+          await waitUntil(async () => (await reqJson<{ ready: boolean }>(`${SCORING_URL}/api/publication/gate`, 'GET', undefined, token)).data.ready);
+          const rel2 = await reqJson<{ revisionNumber: number }>(`${SCORING_URL}/api/publication/release`, 'POST', { reason: 'Revision 2 final release' }, token);
+          assertCheck(assertions, 'rev2_released_once_complete', rel2.status === 201 && rel2.data.revisionNumber === 2, JSON.stringify(rel2.data));
+
+          await waitUntil(async () => (await reqJson<{ currentRevisionNumber?: number }>(`${RESULTS_URL}/api/results/status`)).data.currentRevisionNumber === 2);
+          const candFinal = await reqJson<{ revisionNumber: number; rawMarks: number }>(`${RESULTS_URL}/api/results/candidate/CAND-S19-1`, 'GET', undefined, candToken1);
+          assertCheck(assertions, 'cand_sees_rev2_after_release', candFinal.data.revisionNumber === 2 && candFinal.data.rawMarks > candAtRelease.data.rawMarks, JSON.stringify(candFinal.data));
+
+          observedState = { rev1Marks: candAtRelease.data.rawMarks, rev2Marks: candFinal.data.rawMarks, blockedHoldReasons: blockedAtTime.data.error?.details?.holdReasons };
+        }
+      );
+
     default:
       throw new Error(`Unknown scenario ID ${id}`);
   }
@@ -1105,14 +1224,14 @@ export async function runScenariosCli(ids: number[]): Promise<ScenarioReport[]> 
 const isMain = process.argv[1]?.endsWith('scenario-runner.ts');
 if (isMain) {
   const args = process.argv.slice(2);
-  const allIds = Array.from({ length: 18 }, (_, i) => i + 1);
-  const requiredIds = [1, 2, 4, 7, 10, 11, 12];
+  const allIds = Array.from({ length: 19 }, (_, i) => i + 1);
+  const requiredIds = [1, 2, 4, 7, 10, 11, 12, 19];
   let selected: number[] = requiredIds;
 
   if (args.includes('--all')) {
     selected = allIds;
   } else {
-    const nums = args.map((a) => Number(a)).filter((n) => Number.isInteger(n) && n >= 1 && n <= 18);
+    const nums = args.map((a) => Number(a)).filter((n) => Number.isInteger(n) && n >= 1 && n <= 19);
     if (nums.length > 0) selected = nums;
   }
 

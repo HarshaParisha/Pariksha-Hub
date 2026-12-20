@@ -133,6 +133,7 @@ export const RevisionPublishedPayloadV1 = z.object({
   ),
   overallMean: z.number(),
   overallStdDev: z.number(),
+  isDemoSeed: z.boolean().optional(),
   results: z.array(
     z.object({
       candidateId: z.string(),

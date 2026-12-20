@@ -1,6 +1,26 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
+
+async function isPortAvailable(port: number): Promise<boolean> {
+  return await new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.once('error', () => resolve(false));
+    srv.once('listening', () => {
+      srv.close(() => resolve(true));
+    });
+    srv.listen(port, '127.0.0.1');
+  });
+}
+
+async function resolveWebPort(preferred = 5173): Promise<number> {
+  if (process.env.WEB_PORT) return Number(process.env.WEB_PORT);
+  for (let p = preferred; p < preferred + 10; p++) {
+    if (await isPortAvailable(p)) return p;
+  }
+  return preferred;
+}
 
 export interface ManagedProcess {
   name: string;
@@ -15,6 +35,8 @@ export interface ManagedProcess {
 export class ClusterManager {
   private readonly procs = new Map<string, ManagedProcess>();
   private readonly baseEnv: Record<string, string>;
+  public readonly isComposeMode = process.env.COMPOSE_MODE === 'true';
+  public webPort = Number(process.env.WEB_PORT || 5173);
 
   constructor(
     private readonly rootDir: string,
@@ -24,6 +46,8 @@ export class ClusterManager {
       ...(process.env as Record<string, string>),
       INFRA_MODE: process.env.INFRA_MODE || 'local',
       ENABLE_TEST_CONTROLS: 'true',
+      ENABLE_DEMO_LOGIN: 'true',
+      INTERNAL_SERVICE_SECRET: process.env.INTERNAL_SERVICE_SECRET || 'local-dev-internal-service-secret',
       LOCAL_INFRA_URL: extraEnv.LOCAL_INFRA_URL || 'http://127.0.0.1:4090',
       ADMISSIONS_URL: extraEnv.ADMISSIONS_URL || 'http://127.0.0.1:4001',
       ALLOCATION_URL: extraEnv.ALLOCATION_URL || 'http://127.0.0.1:4002',
@@ -35,6 +59,11 @@ export class ClusterManager {
   }
 
   async startProcess(spec: ManagedProcess, quiet = true): Promise<void> {
+    if (this.isComposeMode) {
+      execFileSync('docker', ['compose', 'start', spec.name], { cwd: this.rootDir, stdio: 'ignore' });
+      await waitForHealth(spec.healthUrl, 45_000, spec.name);
+      return;
+    }
     const tsxCli = path.join(this.rootDir, 'node_modules', 'tsx', 'dist', 'cli.mjs');
     const useDirectTsx = spec.command === 'tsx' && fs.existsSync(tsxCli);
     const cmd = useDirectTsx ? process.execPath : spec.command;
@@ -55,6 +84,16 @@ export class ClusterManager {
   }
 
   async startCoreCluster(options: { includeWeb?: boolean; quiet?: boolean; dataDir?: string } = {}) {
+    if (this.isComposeMode) {
+      await Promise.all([
+        waitForHealth(`${this.baseEnv.ADMISSIONS_URL}/health`, 45_000, 'admissions-payments'),
+        waitForHealth(`${this.baseEnv.ALLOCATION_URL}/health`, 45_000, 'allocation-cards'),
+        waitForHealth(`${this.baseEnv.SCORING_URL}/health`, 45_000, 'scans-scoring'),
+        waitForHealth(`${this.baseEnv.RESULTS_URL}/health`, 45_000, 'results-reader'),
+        waitForHealth(`${this.baseEnv.SIMULATORS_URL}/health`, 45_000, 'simulators'),
+      ]);
+      return;
+    }
     const quiet = options.quiet ?? true;
     const dataEnv = options.dataDir ? { LOCAL_DATA_DIR: options.dataDir } : {};
 
@@ -134,14 +173,16 @@ export class ClusterManager {
     ]);
 
     if (options.includeWeb) {
+      this.webPort = await resolveWebPort(5173);
       const viteBin = path.join(this.rootDir, 'node_modules', '.bin', process.platform === 'win32' ? 'vite.cmd' : 'vite');
       await this.startProcess(
         {
           name: 'web',
           cwd: path.join(this.rootDir, 'apps/web'),
           command: fs.existsSync(viteBin) ? viteBin : 'pnpm',
-          args: fs.existsSync(viteBin) ? ['--port', '5173', '--host'] : ['dev'],
-          healthUrl: 'http://127.0.0.1:5173',
+          args: fs.existsSync(viteBin) ? ['--port', String(this.webPort), '--strictPort', '--host'] : ['dev'],
+          healthUrl: `http://127.0.0.1:${this.webPort}`,
+          env: { WEB_PORT: String(this.webPort) },
         },
         quiet
       );
@@ -152,6 +193,11 @@ export class ClusterManager {
     workerType: 'cards-worker' | 'scoring-worker',
     options: { name?: string; port?: number; quiet?: boolean; extraEnv?: Record<string, string> } = {}
   ) {
+    if (this.isComposeMode) {
+      execFileSync('docker', ['compose', 'start', workerType], { cwd: this.rootDir, stdio: 'ignore' });
+      await new Promise((r) => setTimeout(r, 2000));
+      return;
+    }
     const name = options.name || workerType;
     const defaultPort = workerType === 'cards-worker' ? 4006 : 4007;
     const port = options.port || defaultPort;
@@ -174,6 +220,11 @@ export class ClusterManager {
   }
 
   async killProcess(name: string): Promise<{ pid: number | undefined; killedAt: string }> {
+    if (this.isComposeMode) {
+      execFileSync('docker', ['compose', 'kill', '-s', 'SIGKILL', name], { cwd: this.rootDir, stdio: 'ignore' });
+      await new Promise((r) => setTimeout(r, 300));
+      return { pid: undefined, killedAt: new Date().toISOString() };
+    }
     const entry = this.procs.get(name);
     const pid = entry?.proc?.pid;
     if (entry?.proc) {
@@ -193,6 +244,7 @@ export class ClusterManager {
   }
 
   async stopAll(): Promise<void> {
+    if (this.isComposeMode) return;
     const names = Array.from(this.procs.keys()).reverse();
     for (const n of names) {
       await this.killProcess(n);
@@ -200,20 +252,25 @@ export class ClusterManager {
   }
 
   async resetAllState(): Promise<void> {
-    await Promise.all([
-      fetch(`${this.baseEnv.LOCAL_INFRA_URL}/broker/reset`, { method: 'POST' }),
-      fetch(`${this.baseEnv.LOCAL_INFRA_URL}/cache/reset`, { method: 'POST' }),
-      fetch(`${this.baseEnv.LOCAL_INFRA_URL}/internal/clock/set`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ reset: true }),
-      }),
+    const calls: Array<Promise<Response>> = [
       fetch(`${this.baseEnv.SIMULATORS_URL}/internal/reset`, { method: 'POST' }),
       fetch(`${this.baseEnv.ADMISSIONS_URL}/internal/test/reset`, { method: 'POST' }),
       fetch(`${this.baseEnv.ALLOCATION_URL}/internal/test/reset`, { method: 'POST' }),
       fetch(`${this.baseEnv.SCORING_URL}/internal/test/reset`, { method: 'POST' }),
       fetch(`${this.baseEnv.RESULTS_URL}/internal/test/reset`, { method: 'POST' }),
-    ]);
+    ];
+    if (!this.isComposeMode) {
+      calls.unshift(
+        fetch(`${this.baseEnv.LOCAL_INFRA_URL}/broker/reset`, { method: 'POST' }),
+        fetch(`${this.baseEnv.LOCAL_INFRA_URL}/cache/reset`, { method: 'POST' }),
+        fetch(`${this.baseEnv.LOCAL_INFRA_URL}/internal/clock/set`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ reset: true }),
+        })
+      );
+    }
+    await Promise.all(calls);
   }
 }
 

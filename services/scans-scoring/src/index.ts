@@ -23,6 +23,7 @@ import {
   enqueueOutbox,
   processInboxIdempotently,
   requireAuth,
+  requireInternalAuth,
   requireRole,
   requireTestControls,
   type SqlExecutor,
@@ -109,6 +110,14 @@ async function computeReleaseGate(scheduledReleaseAt?: string | null) {
   const qBatchCount = Number(quarantinedBatches.rows[0]?.c || 0);
   if (qBatchCount > 0) {
     holdReasons.push(`${qBatchCount} scan batch${qBatchCount === 1 ? ' is' : 'es are'} quarantined.`);
+  }
+
+  const intakeBatches = await db.query<{ c: string }>(
+    `SELECT COUNT(*)::text AS c FROM scan_batches WHERE status = 'QUEUED_FOR_INTAKE'`
+  );
+  const intakeCount = Number(intakeBatches.rows[0]?.c || 0);
+  if (intakeCount > 0) {
+    holdReasons.push(`${intakeCount} scan batch${intakeCount === 1 ? ' is' : 'es are'} still in intake processing.`);
   }
 
   const heldSheets = await db.query<{ c: string }>(
@@ -431,7 +440,7 @@ app.get('/api/scans/overview', requireAuth, requireRole('SCAN_HUB', 'REVIEWER', 
 });
 
 // Internal endpoint for scoring-worker to fetch batch parts & commit intake results
-app.get('/internal/scans/batches/:batchId/bundle', async (req, res) => {
+app.get('/internal/scans/batches/:batchId/bundle', requireInternalAuth, async (req, res) => {
   const bRes = await db.query(`SELECT * FROM scan_batches WHERE batch_id = $1`, [req.params.batchId]);
   if (bRes.rows.length === 0) {
     res.status(404).json({ error: 'Not found' });
@@ -443,7 +452,7 @@ app.get('/internal/scans/batches/:batchId/bundle', async (req, res) => {
   res.json({ batch: bRes.rows[0], parts: parts.rows });
 });
 
-app.post('/internal/scans/batches/:batchId/intake-result', async (req, res) => {
+app.post('/internal/scans/batches/:batchId/intake-result', requireInternalAuth, async (req, res) => {
   await clock.sync?.();
   const batchId = req.params.batchId;
   const {
@@ -941,7 +950,7 @@ app.get('/api/keys', requireAuth, requireRole('EXPERT', 'PUBLISHER', 'CONTROLLER
 });
 
 // Internal scoring worker endpoints
-app.get('/internal/scoring/job-data', async (req, res) => {
+app.get('/internal/scoring/job-data', requireInternalAuth, async (req, res) => {
   const logicalSheetId = String(req.query.logicalSheetId || '');
   const paperId = String(req.query.paperId || '');
   const keyVersion = Number(req.query.keyVersion || 0);
@@ -967,7 +976,7 @@ app.get('/internal/scoring/job-data', async (req, res) => {
   res.json({ sheet: sheetRes.rows[0], keyItems: keyRes.rows[0].items_json });
 });
 
-app.post('/internal/scoring/commit', async (req, res) => {
+app.post('/internal/scoring/commit', requireInternalAuth, async (req, res) => {
   await clock.sync?.();
   const {
     jobId,
@@ -1047,10 +1056,17 @@ app.post('/internal/scoring/commit', async (req, res) => {
 });
 
 app.get('/api/scoring/overview', requireAuth, requireRole('EXPERT', 'PUBLISHER', 'CONTROLLER', 'REVIEWER', 'HELPDESK', 'SYSTEM'), async (_req, res) => {
-  const gate = await computeReleaseGate(null);
+  const sched =
+    (
+      await db.query<{ scheduled_release_at: string | null; label: string; is_demo_seed: boolean }>(
+        `SELECT * FROM publication_schedule WHERE exam_id = $1`,
+        [DEFAULT_EXAM_ID]
+      )
+    ).rows[0] || null;
+  const gate = await computeReleaseGate(sched?.scheduled_release_at || null);
   const rescoreRuns = await db.query(`SELECT * FROM rescore_runs ORDER BY created_at DESC LIMIT 10`);
   const revisions = await db.query(
-    `SELECT revision_number, revision_id, status, reason, published_at, merit_digest, overall_mean, overall_std_dev, stats_json, key_versions_json
+    `SELECT revision_number, revision_id, status, reason, scheduled_release_at, published_at, is_demo_seed, merit_digest, overall_mean, overall_std_dev, stats_json, key_versions_json
      FROM result_revisions ORDER BY revision_number DESC`
   );
   const holds = await db.query(`SELECT * FROM publication_holds ORDER BY attempted_at DESC LIMIT 10`);
@@ -1058,6 +1074,7 @@ app.get('/api/scoring/overview', requireAuth, requireRole('EXPERT', 'PUBLISHER',
   const deptUpdates = await db.query(`SELECT department_id, delivery_status, COUNT(*)::text AS count FROM department_updates GROUP BY department_id, delivery_status`);
   res.json({
     gate,
+    schedule: sched,
     rescoreRuns: rescoreRuns.rows,
     revisions: revisions.rows,
     holds: holds.rows,
@@ -1066,25 +1083,348 @@ app.get('/api/scoring/overview', requireAuth, requireRole('EXPERT', 'PUBLISHER',
   });
 });
 
-// Publication gate & release (Scenario 10, 12, 13, 14, 18)
+// Publication schedule, stage & release (Scenarios 10, 12, 13, 14, 18, 19)
 app.get('/api/publication/gate', requireAuth, requireRole('PUBLISHER', 'CONTROLLER', 'EXPERT', 'SYSTEM'), async (req, res) => {
-  const scheduledReleaseAt = typeof req.query.scheduledReleaseAt === 'string' ? req.query.scheduledReleaseAt : null;
+  const sched = (await db.query<{ scheduled_release_at: string | null }>(`SELECT scheduled_release_at FROM publication_schedule WHERE exam_id = $1`, [DEFAULT_EXAM_ID])).rows[0];
+  const scheduledReleaseAt =
+    typeof req.query.scheduledReleaseAt === 'string'
+      ? req.query.scheduledReleaseAt
+      : sched?.scheduled_release_at || null;
   const gate = await computeReleaseGate(scheduledReleaseAt);
-  res.json(gate);
+  res.json({ ...gate, scheduledReleaseAt });
+});
+
+app.post('/api/publication/schedule', requireAuth, requireRole('PUBLISHER', 'SYSTEM'), async (req, res) => {
+  await clock.sync?.(true);
+  const { scheduledReleaseAt, label = '', isDemoSeed = false } = req.body as {
+    scheduledReleaseAt: string | null;
+    label?: string;
+    isDemoSeed?: boolean;
+  };
+  const nowIso = clock.nowIso();
+  await db.transaction(async (tx) => {
+    await tx.query(
+      `INSERT INTO publication_schedule (exam_id, scheduled_release_at, label, is_demo_seed, updated_by, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (exam_id) DO UPDATE SET
+         scheduled_release_at = EXCLUDED.scheduled_release_at,
+         label = EXCLUDED.label,
+         is_demo_seed = EXCLUDED.is_demo_seed,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = EXCLUDED.updated_at`,
+      [DEFAULT_EXAM_ID, scheduledReleaseAt, label, isDemoSeed, req.session!.userId, nowIso]
+    );
+    await enqueueOutbox(
+      tx,
+      'scoring.schedule.updated',
+      buildEnvelope({
+        eventType: 'PublicationScheduleUpdated',
+        producer: 'scans-scoring',
+        aggregateId: DEFAULT_EXAM_ID,
+        aggregateVersion: Math.floor(clock.epochMs() / 1000),
+        correlationId: req.correlationId,
+        clock,
+        payload: {
+          examId: DEFAULT_EXAM_ID,
+          scheduledReleaseAt,
+          label,
+          isDemoSeed,
+          updatedAt: nowIso,
+        },
+      })
+    );
+  });
+  await outboxRelay.flushOnce();
+  res.json({ ok: true, scheduledReleaseAt, label, isDemoSeed });
+});
+
+async function computeCandidateSnapshotTx(tx: SqlExecutor, prevRev: { revision_number: number; key_versions_json: Record<string, number>; results_json: Array<{ candidateId: string; rawUnits: number; normalisedMarks: number }> } | null, nextRevNum: number, revisionId: string) {
+  const latestKeys = await getLatestKeyMap(tx);
+  const sheets = (
+    await tx.query<{
+      logical_sheet_id: string;
+      candidate_id: string;
+      shift_id: string;
+      paper_id: string;
+      extraction_version: number;
+    }>(
+      `SELECT logical_sheet_id, candidate_id, shift_id, paper_id, extraction_version
+       FROM logical_sheets WHERE status IN ('ACCEPTED', 'RESOLVED') ORDER BY candidate_id ASC`
+    )
+  ).rows;
+
+  const rosterRows = (await tx.query<{ candidate_id: string; full_name: string; date_of_birth: string }>(`SELECT * FROM candidate_roster`)).rows;
+  const rosterMap = new Map(rosterRows.map((r) => [r.candidate_id, r]));
+
+  const meritInputs = [];
+  for (const s of sheets) {
+    const k = latestKeys.get(s.paper_id)!;
+    const sc = (
+      await tx.query<{
+        raw_units: number;
+        wrong_count: number;
+        question_outcomes_json: QuestionOutcome[];
+      }>(
+        `SELECT raw_units, wrong_count, question_outcomes_json
+         FROM score_records WHERE logical_sheet_id = $1 AND key_version = $2 AND extraction_version = $3`,
+        [s.logical_sheet_id, k.key_version, s.extraction_version]
+      )
+    ).rows[0];
+    const r = rosterMap.get(s.candidate_id);
+    meritInputs.push({
+      candidateId: s.candidate_id,
+      fullName: r?.full_name || s.candidate_id,
+      dateOfBirth: r?.date_of_birth || '2000-01-01',
+      shiftId: s.shift_id,
+      paperId: s.paper_id,
+      rawUnits: sc.raw_units,
+      wrongCount: sc.wrong_count,
+      outcomes: sc.question_outcomes_json,
+    });
+  }
+
+  const merit = computeNormalisedMerit(meritInputs);
+  const prevMap = new Map((prevRev?.results_json || []).map((r) => [r.candidateId, r]));
+
+  const keyVersionsByShift: Record<string, number> = {};
+  for (const sh of SHIFTS) {
+    const k = latestKeys.get(sh.paperId);
+    if (k) keyVersionsByShift[sh.shiftId] = k.key_version;
+  }
+
+  const postSlots: Array<{ departmentId: string; postId: string }> = [];
+  for (const d of DEPARTMENTS) {
+    for (let v = 0; v < d.vacancies; v++) {
+      postSlots.push({ departmentId: d.departmentId, postId: d.posts[v % d.posts.length] });
+    }
+  }
+
+  const outcomeMap = new Map(meritInputs.map((m) => [m.candidateId, m.outcomes]));
+  const finalResults = [];
+  for (let idx = 0; idx < merit.ranked.length; idx++) {
+    const entry = merit.ranked[idx];
+    const prev = prevMap.get(entry.candidateId) || null;
+    const slot = idx < postSlots.length ? postSlots[idx] : null;
+    const selectionToken = slot
+      ? `SEL-${crypto
+          .createHash('sha256')
+          .update(`${revisionId}:${entry.candidateId}:${slot.postId}`)
+          .digest('hex')
+          .slice(0, 16)
+          .toUpperCase()}`
+      : null;
+
+    let explanation = `Initial published score under Revision ${nextRevNum}.`;
+    const affectedQuestions: number[] = [];
+
+    if (prev) {
+      const shiftMeta = SHIFTS.find((s) => s.shiftId === entry.shiftId)!;
+      const prevKeyVer = prevRev!.key_versions_json[entry.shiftId];
+      const currKeyVer = keyVersionsByShift[entry.shiftId];
+      if (prevKeyVer && currKeyVer && prevKeyVer !== currKeyVer) {
+        const oldKeyRow = (
+          await tx.query<{ items_json: KeyQuestionItem[] }>(
+            `SELECT items_json FROM answer_keys WHERE paper_id = $1 AND key_version = $2`,
+            [shiftMeta.paperId, prevKeyVer]
+          )
+        ).rows[0];
+        const newKeyRow = latestKeys.get(shiftMeta.paperId)!;
+        if (oldKeyRow && newKeyRow) {
+          for (let q = 0; q < 150; q++) {
+            const o = oldKeyRow.items_json[q];
+            const n = newKeyRow.items_json[q];
+            if (
+              o.dropped !== n.dropped ||
+              JSON.stringify(o.correctChoices) !== JSON.stringify(n.correctChoices)
+            ) {
+              affectedQuestions.push(o.questionNumber);
+            }
+          }
+        }
+      }
+      const rawChanged = prev.rawUnits !== entry.rawUnits;
+      const normChanged = prev.normalisedMarks !== entry.normalisedMarks;
+      const parts: string[] = [];
+      if (affectedQuestions.length > 0) {
+        parts.push(
+          `Key updated for ${entry.shiftId} (${entry.paperId} v${prevKeyVer} -> v${currKeyVer}); changed/dropped question(s): ${affectedQuestions.join(', ')}.`
+        );
+      }
+      if (rawChanged) {
+        parts.push(`Raw marks changed from ${prev.rawUnits / 4} to ${entry.rawMarks}.`);
+      } else {
+        parts.push(`Raw marks remained ${entry.rawMarks}.`);
+      }
+      if (normChanged) {
+        parts.push(
+          `Normalised marks updated from ${prev.normalisedMarks} to ${entry.normalisedMarks} due to recomputed shift statistics across all shifts.`
+        );
+      }
+      explanation = parts.join(' ');
+    }
+
+    const outcomes = outcomeMap.get(entry.candidateId) || [];
+    finalResults.push({
+      ...entry,
+      priorRawUnits: prev ? prev.rawUnits : null,
+      priorNormalisedMarks: prev ? prev.normalisedMarks : null,
+      explanation,
+      affectedQuestions,
+      selectedPostId: slot?.postId || null,
+      selectedDepartmentId: slot?.departmentId || null,
+      selectionToken,
+      droppedCount: outcomes.filter((o) => o.outcome === 'DROPPED').length,
+    });
+  }
+
+  return { merit, keyVersionsByShift, finalResults };
+}
+
+app.post('/api/publication/stage', requireAuth, requireRole('PUBLISHER', 'SYSTEM'), async (req, res) => {
+  await clock.sync?.(true);
+  const { reason, scheduledReleaseAt, isDemoSeed = false } = req.body as {
+    reason: string;
+    scheduledReleaseAt?: string;
+    isDemoSeed?: boolean;
+  };
+  if (!reason?.trim()) {
+    res.status(400).json(formatError('REASON_REQUIRED', 'Staging a revision requires a public reason', req.correlationId));
+    return;
+  }
+
+  // Completeness check (ignoring scheduledReleaseAt because staging prepares the revision before release time)
+  const gate = await computeReleaseGate(null);
+  if (!gate.ready) {
+    res.status(409).json(
+      formatError('STAGE_BLOCKED', 'Cannot stage an incomplete revision.', req.correlationId, {
+        holdReasons: gate.holdReasons,
+      })
+    );
+    return;
+  }
+
+  const staged = await db.transaction(async (tx) => {
+    const prevRev = (
+      await tx.query<{
+        revision_number: number;
+        key_versions_json: Record<string, number>;
+        results_json: Array<{ candidateId: string; rawUnits: number; normalisedMarks: number }>;
+      }>(`SELECT revision_number, key_versions_json, results_json FROM result_revisions WHERE status = 'PUBLISHED' ORDER BY revision_number DESC LIMIT 1`)
+    ).rows[0] || null;
+    const nextRevNum = (prevRev?.revision_number ?? 0) + 1;
+    const revisionId = `REV-${DEFAULT_EXAM_ID}-R${nextRevNum}`;
+
+    const { merit, keyVersionsByShift, finalResults } = await computeCandidateSnapshotTx(
+      tx,
+      prevRev,
+      nextRevNum,
+      revisionId
+    );
+
+    const effectiveSchedule = scheduledReleaseAt || null;
+    await tx.query(
+      `INSERT INTO result_revisions (
+        revision_number, revision_id, exam_id, status, reason, scheduled_release_at,
+        published_at, published_by, is_demo_seed, key_versions_json, stats_json, overall_mean, overall_std_dev, merit_digest, results_json
+      ) VALUES ($1,$2,$3,'STAGED',$4,$5,NULL,$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13::jsonb)
+      ON CONFLICT (revision_number) DO UPDATE SET
+        reason = EXCLUDED.reason,
+        scheduled_release_at = EXCLUDED.scheduled_release_at,
+        is_demo_seed = EXCLUDED.is_demo_seed,
+        key_versions_json = EXCLUDED.key_versions_json,
+        stats_json = EXCLUDED.stats_json,
+        overall_mean = EXCLUDED.overall_mean,
+        overall_std_dev = EXCLUDED.overall_std_dev,
+        merit_digest = EXCLUDED.merit_digest,
+        results_json = EXCLUDED.results_json
+      WHERE result_revisions.status = 'STAGED'`,
+      [
+        nextRevNum,
+        revisionId,
+        DEFAULT_EXAM_ID,
+        reason.trim(),
+        effectiveSchedule,
+        req.session!.userId,
+        isDemoSeed,
+        JSON.stringify(keyVersionsByShift),
+        JSON.stringify(merit.statsByShift),
+        merit.overallMean,
+        merit.overallStdDev,
+        merit.meritDigest,
+        JSON.stringify(finalResults),
+      ]
+    );
+
+    if (effectiveSchedule) {
+      const nowIso = clock.nowIso();
+      await tx.query(
+        `INSERT INTO publication_schedule (exam_id, scheduled_release_at, label, is_demo_seed, updated_by, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (exam_id) DO UPDATE SET
+           scheduled_release_at = EXCLUDED.scheduled_release_at,
+           label = EXCLUDED.label,
+           is_demo_seed = EXCLUDED.is_demo_seed,
+           updated_by = EXCLUDED.updated_by,
+           updated_at = EXCLUDED.updated_at`,
+        [DEFAULT_EXAM_ID, effectiveSchedule, reason.trim(), isDemoSeed, req.session!.userId, nowIso]
+      );
+      await enqueueOutbox(
+        tx,
+        'scoring.schedule.updated',
+        buildEnvelope({
+          eventType: 'PublicationScheduleUpdated',
+          producer: 'scans-scoring',
+          aggregateId: DEFAULT_EXAM_ID,
+          aggregateVersion: Math.floor(clock.epochMs() / 1000),
+          correlationId: req.correlationId,
+          clock,
+          payload: {
+            examId: DEFAULT_EXAM_ID,
+            scheduledReleaseAt: effectiveSchedule,
+            label: reason.trim(),
+            isDemoSeed,
+            updatedAt: nowIso,
+          },
+        })
+      );
+    }
+
+    return {
+      revisionNumber: nextRevNum,
+      revisionId,
+      status: 'STAGED',
+      scheduledReleaseAt: effectiveSchedule,
+      meritDigest: merit.meritDigest,
+      candidateCount: finalResults.length,
+    };
+  });
+
+  await outboxRelay.flushOnce();
+  res.status(201).json(staged);
 });
 
 app.post('/api/publication/release', requireAuth, requireRole('PUBLISHER', 'SYSTEM'), async (req, res) => {
-  await clock.sync?.();
-  const { reason, scheduledReleaseAt } = req.body as {
+  await clock.sync?.(true);
+  const { reason, scheduledReleaseAt, isDemoSeed = false } = req.body as {
     reason: string;
     scheduledReleaseAt?: string;
+    isDemoSeed?: boolean;
   };
   if (!reason?.trim()) {
     res.status(400).json(formatError('REASON_REQUIRED', 'Publication or correction requires a public reason', req.correlationId));
     return;
   }
 
-  const gate = await computeReleaseGate(scheduledReleaseAt || null);
+  const schedRow = (
+    await db.query<{ scheduled_release_at: string | null; is_demo_seed: boolean }>(
+      `SELECT scheduled_release_at, is_demo_seed FROM publication_schedule WHERE exam_id = $1`,
+      [DEFAULT_EXAM_ID]
+    )
+  ).rows[0];
+  const effectiveScheduledAt = scheduledReleaseAt ?? schedRow?.scheduled_release_at ?? null;
+  const effectiveDemoFlag = Boolean(isDemoSeed || schedRow?.is_demo_seed);
+
+  const gate = await computeReleaseGate(effectiveScheduledAt);
   if (!gate.ready) {
     await db.query(
       `INSERT INTO publication_holds (hold_id, attempted_at, reasons_json) VALUES ($1,$2,$3::jsonb)`,
@@ -1100,64 +1440,13 @@ app.post('/api/publication/release', requireAuth, requireRole('PUBLISHER', 'SYST
 
   const published = await db.transaction(async (tx) => {
     const latestKeys = await getLatestKeyMap(tx);
-    const sheets = (
+    const prevRev = (
       await tx.query<{
-        logical_sheet_id: string;
-        candidate_id: string;
-        shift_id: string;
-        paper_id: string;
-        extraction_version: number;
-      }>(
-        `SELECT logical_sheet_id, candidate_id, shift_id, paper_id, extraction_version
-         FROM logical_sheets WHERE status IN ('ACCEPTED', 'RESOLVED') ORDER BY candidate_id ASC`
-      )
-    ).rows;
-
-    const rosterRows = (await tx.query<{ candidate_id: string; full_name: string; date_of_birth: string }>(`SELECT * FROM candidate_roster`)).rows;
-    const rosterMap = new Map(rosterRows.map((r) => [r.candidate_id, r]));
-
-    const meritInputs = [];
-    for (const s of sheets) {
-      const k = latestKeys.get(s.paper_id)!;
-      const sc = (
-        await tx.query<{
-          raw_units: number;
-          wrong_count: number;
-          question_outcomes_json: QuestionOutcome[];
-        }>(
-          `SELECT raw_units, wrong_count, question_outcomes_json
-           FROM score_records WHERE logical_sheet_id = $1 AND key_version = $2 AND extraction_version = $3`,
-          [s.logical_sheet_id, k.key_version, s.extraction_version]
-        )
-      ).rows[0];
-      const r = rosterMap.get(s.candidate_id);
-      meritInputs.push({
-        candidateId: s.candidate_id,
-        fullName: r?.full_name || s.candidate_id,
-        dateOfBirth: r?.date_of_birth || '2000-01-01',
-        shiftId: s.shift_id,
-        paperId: s.paper_id,
-        rawUnits: sc.raw_units,
-        wrongCount: sc.wrong_count,
-        outcomes: sc.question_outcomes_json,
-      });
-    }
-
-    const merit = computeNormalisedMerit(meritInputs);
-
-    // Fetch previous published revision to compute per-candidate explanation & changed questions
-    const prevRevRes = await tx.query<{
-      revision_number: number;
-      key_versions_json: Record<string, number>;
-      results_json: Array<{
-        candidateId: string;
-        rawUnits: number;
-        normalisedMarks: number;
-      }>;
-    }>(`SELECT revision_number, key_versions_json, results_json FROM result_revisions WHERE status = 'PUBLISHED' ORDER BY revision_number DESC LIMIT 1`);
-
-    const prevRev = prevRevRes.rows[0] || null;
-    const prevMap = new Map((prevRev?.results_json || []).map((r) => [r.candidateId, r]));
+        revision_number: number;
+        key_versions_json: Record<string, number>;
+        results_json: Array<{ candidateId: string; rawUnits: number; normalisedMarks: number }>;
+      }>(`SELECT revision_number, key_versions_json, results_json FROM result_revisions WHERE status = 'PUBLISHED' ORDER BY revision_number DESC LIMIT 1`)
+    ).rows[0] || null;
     const nextRevNum = (prevRev?.revision_number ?? 0) + 1;
     const revisionId = `REV-${DEFAULT_EXAM_ID}-R${nextRevNum}`;
 
@@ -1167,115 +1456,98 @@ app.post('/api/publication/release', requireAuth, requireRole('PUBLISHER', 'SYST
       if (k) keyVersionsByShift[sh.shiftId] = k.key_version;
     }
 
-    // Assign top merit ranks to synthetic department vacancies (explicit demo assumption documented in docs/solution.md)
-    const postSlots: Array<{ departmentId: string; postId: string }> = [];
-    for (const d of DEPARTMENTS) {
-      for (let v = 0; v < d.vacancies; v++) {
-        postSlots.push({ departmentId: d.departmentId, postId: d.posts[v % d.posts.length] });
-      }
-    }
-
-    const outcomeMap = new Map(meritInputs.map((m) => [m.candidateId, m.outcomes]));
-
-    const finalResults = [];
-    for (let idx = 0; idx < merit.ranked.length; idx++) {
-      const entry = merit.ranked[idx];
-      const prev = prevMap.get(entry.candidateId) || null;
-      const slot = idx < postSlots.length ? postSlots[idx] : null;
-      const selectionToken = slot
-        ? `SEL-${crypto
-            .createHash('sha256')
-            .update(`${revisionId}:${entry.candidateId}:${slot.postId}`)
-            .digest('hex')
-            .slice(0, 16)
-            .toUpperCase()}`
-        : null;
-
-      let explanation = `Initial published score under Revision ${nextRevNum}.`;
-      const affectedQuestions: number[] = [];
-
-      if (prev) {
-        const shiftMeta = SHIFTS.find((s) => s.shiftId === entry.shiftId)!;
-        const prevKeyVer = prevRev!.key_versions_json[entry.shiftId];
-        const currKeyVer = keyVersionsByShift[entry.shiftId];
-        if (prevKeyVer && currKeyVer && prevKeyVer !== currKeyVer) {
-          const oldKeyRow = (
-            await tx.query<{ items_json: KeyQuestionItem[] }>(
-              `SELECT items_json FROM answer_keys WHERE paper_id = $1 AND key_version = $2`,
-              [shiftMeta.paperId, prevKeyVer]
-            )
-          ).rows[0];
-          const newKeyRow = latestKeys.get(shiftMeta.paperId)!;
-          if (oldKeyRow && newKeyRow) {
-            for (let q = 0; q < 150; q++) {
-              const o = oldKeyRow.items_json[q];
-              const n = newKeyRow.items_json[q];
-              if (
-                o.dropped !== n.dropped ||
-                JSON.stringify(o.correctChoices) !== JSON.stringify(n.correctChoices)
-              ) {
-                affectedQuestions.push(o.questionNumber);
-              }
-            }
-          }
-        }
-        const rawChanged = prev.rawUnits !== entry.rawUnits;
-        const normChanged = prev.normalisedMarks !== entry.normalisedMarks;
-        const parts: string[] = [];
-        if (affectedQuestions.length > 0) {
-          parts.push(
-            `Key updated for ${entry.shiftId} (${entry.paperId} v${prevKeyVer} -> v${currKeyVer}); changed/dropped question(s): ${affectedQuestions.join(', ')}.`
-          );
-        }
-        if (rawChanged) {
-          parts.push(`Raw marks changed from ${prev.rawUnits / 4} to ${entry.rawMarks}.`);
-        } else {
-          parts.push(`Raw marks remained ${entry.rawMarks}.`);
-        }
-        if (normChanged) {
-          parts.push(
-            `Normalised marks updated from ${prev.normalisedMarks} to ${entry.normalisedMarks} due to recomputed shift statistics across all shifts.`
-          );
-        }
-        explanation = parts.join(' ');
-      }
-
-      const outcomes = outcomeMap.get(entry.candidateId) || [];
-      finalResults.push({
-        ...entry,
-        priorRawUnits: prev ? prev.rawUnits : null,
-        priorNormalisedMarks: prev ? prev.normalisedMarks : null,
-        explanation,
-        affectedQuestions,
-        selectedPostId: slot?.postId || null,
-        selectedDepartmentId: slot?.departmentId || null,
-        selectionToken,
-        droppedCount: outcomes.filter((o) => o.outcome === 'DROPPED').length,
-      });
-    }
+    // Check if an identical complete STAGED revision exists for nextRevNum
+    const stagedRow = (
+      await tx.query<{
+        revision_number: number;
+        revision_id: string;
+        key_versions_json: Record<string, number>;
+        stats_json: Record<string, { shiftId: string; count: number; mean: number; stdDev: number }>;
+        overall_mean: number;
+        overall_std_dev: number;
+        merit_digest: string;
+        results_json: Array<{
+          candidateId: string;
+          fullName: string;
+          shiftId: string;
+          paperId: string;
+          rawUnits: number;
+          rawMarks: number;
+          wrongCount: number;
+          normalisedMarks: number;
+          rank: number;
+          priorRawUnits: number | null;
+          priorNormalisedMarks: number | null;
+          explanation: string;
+          affectedQuestions: number[];
+          selectedPostId: string | null;
+          selectedDepartmentId: string | null;
+          selectionToken: string | null;
+        }>;
+      }>(`SELECT * FROM result_revisions WHERE revision_number = $1 AND status = 'STAGED'`, [nextRevNum])
+    ).rows[0];
 
     const publishedAt = clock.nowIso();
-    await tx.query(
-      `INSERT INTO result_revisions (
-        revision_number, revision_id, exam_id, status, reason, scheduled_release_at,
-        published_at, published_by, key_versions_json, stats_json, overall_mean, overall_std_dev, merit_digest, results_json
-      ) VALUES ($1,$2,$3,'PUBLISHED',$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13::jsonb)`,
-      [
-        nextRevNum,
-        revisionId,
-        DEFAULT_EXAM_ID,
-        reason.trim(),
-        scheduledReleaseAt || publishedAt,
-        publishedAt,
-        req.session!.userId,
-        JSON.stringify(keyVersionsByShift),
-        JSON.stringify(merit.statsByShift),
-        merit.overallMean,
-        merit.overallStdDev,
-        merit.meritDigest,
-        JSON.stringify(finalResults),
-      ]
-    );
+    let finalStats: Record<string, { shiftId: string; count: number; mean: number; stdDev: number }>;
+    let finalOverallMean: number;
+    let finalOverallStdDev: number;
+    let finalDigest: string;
+    let finalResults: typeof stagedRow.results_json;
+
+    if (stagedRow && JSON.stringify(stagedRow.key_versions_json) === JSON.stringify(keyVersionsByShift)) {
+      // Promote the exact staged snapshot
+      finalStats = stagedRow.stats_json;
+      finalOverallMean = stagedRow.overall_mean;
+      finalOverallStdDev = stagedRow.overall_std_dev;
+      finalDigest = stagedRow.merit_digest;
+      finalResults = stagedRow.results_json;
+
+      await tx.query(
+        `UPDATE result_revisions
+         SET status = 'PUBLISHED', reason = $2, scheduled_release_at = $3, published_at = $4, published_by = $5, is_demo_seed = $6
+         WHERE revision_number = $1`,
+        [nextRevNum, reason.trim(), effectiveScheduledAt || publishedAt, publishedAt, req.session!.userId, effectiveDemoFlag]
+      );
+    } else {
+      const computed = await computeCandidateSnapshotTx(tx, prevRev, nextRevNum, revisionId);
+      finalStats = computed.merit.statsByShift;
+      finalOverallMean = computed.merit.overallMean;
+      finalOverallStdDev = computed.merit.overallStdDev;
+      finalDigest = computed.merit.meritDigest;
+      finalResults = computed.finalResults;
+
+      await tx.query(
+        `INSERT INTO result_revisions (
+          revision_number, revision_id, exam_id, status, reason, scheduled_release_at,
+          published_at, published_by, is_demo_seed, key_versions_json, stats_json, overall_mean, overall_std_dev, merit_digest, results_json
+        ) VALUES ($1,$2,$3,'PUBLISHED',$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12,$13,$14::jsonb)
+        ON CONFLICT (revision_number) DO UPDATE SET
+          status = 'PUBLISHED', reason = EXCLUDED.reason, scheduled_release_at = EXCLUDED.scheduled_release_at,
+          published_at = EXCLUDED.published_at, published_by = EXCLUDED.published_by, is_demo_seed = EXCLUDED.is_demo_seed,
+          key_versions_json = EXCLUDED.key_versions_json, stats_json = EXCLUDED.stats_json,
+          overall_mean = EXCLUDED.overall_mean, overall_std_dev = EXCLUDED.overall_std_dev,
+          merit_digest = EXCLUDED.merit_digest, results_json = EXCLUDED.results_json`,
+        [
+          nextRevNum,
+          revisionId,
+          DEFAULT_EXAM_ID,
+          reason.trim(),
+          effectiveScheduledAt || publishedAt,
+          publishedAt,
+          req.session!.userId,
+          effectiveDemoFlag,
+          JSON.stringify(keyVersionsByShift),
+          JSON.stringify(finalStats),
+          finalOverallMean,
+          finalOverallStdDev,
+          finalDigest,
+          JSON.stringify(finalResults),
+        ]
+      );
+    }
+
+    // Clear active future schedule once published so next correction uses explicit schedule if set
+    await tx.query(`DELETE FROM publication_schedule WHERE exam_id = $1`, [DEFAULT_EXAM_ID]);
 
     // Enqueue RevisionPublished for results-reader projection
     await enqueueOutbox(
@@ -1295,10 +1567,11 @@ app.post('/api/publication/release', requireAuth, requireRole('PUBLISHER', 'SYST
           publishedAt,
           reason: reason.trim(),
           keyVersionsByShift,
-          statisticsByShift: merit.statsByShift,
-          overallMean: merit.overallMean,
-          overallStdDev: merit.overallStdDev,
-          meritDigest: merit.meritDigest,
+          statisticsByShift: finalStats,
+          overallMean: finalOverallMean,
+          overallStdDev: finalOverallStdDev,
+          isDemoSeed: effectiveDemoFlag,
+          meritDigest: finalDigest,
           results: finalResults,
         },
       })
@@ -1334,17 +1607,17 @@ app.post('/api/publication/release', requireAuth, requireRole('PUBLISHER', 'SYST
       revisionNumber: nextRevNum,
       revisionId,
       publishedAt,
-      meritDigest: merit.meritDigest,
+      isDemoSeed: effectiveDemoFlag,
+      meritDigest: finalDigest,
       candidateCount: finalResults.length,
-      statsByShift: merit.statsByShift,
-      overallMean: merit.overallMean,
-      overallStdDev: merit.overallStdDev,
+      statsByShift: finalStats,
+      overallMean: finalOverallMean,
+      overallStdDev: finalOverallStdDev,
       results: finalResults,
     };
   });
 
   await outboxRelay.flushOnce();
-  // Attempt immediate department webhook deliveries & notification dispatch (non-blocking if simulator outage active)
   await deliverPendingDepartmentUpdates(req.correlationId).catch(() => undefined);
 
   res.status(201).json(published);
@@ -1527,9 +1800,9 @@ app.post('/api/notifications/dispatch', requireAuth, requireRole('PUBLISHER', 'C
 });
 
 // Replay endpoint for Scenario 18 (rebuild results-reader projection from durable published history)
-app.get('/internal/publication/history', async (_req, res) => {
+app.get('/internal/publication/history', requireInternalAuth, async (_req, res) => {
   const rows = await db.query(
-    `SELECT revision_number, revision_id, exam_id, published_at, reason, key_versions_json, stats_json, overall_mean, overall_std_dev, merit_digest, results_json
+    `SELECT revision_number, revision_id, exam_id, published_at, reason, is_demo_seed, key_versions_json, stats_json, overall_mean, overall_std_dev, merit_digest, results_json
      FROM result_revisions WHERE status = 'PUBLISHED' ORDER BY revision_number ASC`
   );
   res.json({ revisions: rows.rows });
@@ -1548,6 +1821,7 @@ app.post('/internal/test/reset', requireTestControls, async (_req, res) => {
     await tx.query(`DELETE FROM department_updates`);
     await tx.query(`DELETE FROM notification_intents`);
     await tx.query(`DELETE FROM publication_holds`);
+    await tx.query(`DELETE FROM publication_schedule`);
     await tx.query(`DELETE FROM result_revisions`);
     await tx.query(`DELETE FROM scoring_jobs`);
     await tx.query(`DELETE FROM rescore_runs`);

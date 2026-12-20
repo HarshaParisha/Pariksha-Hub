@@ -10,6 +10,8 @@ import {
   formatError,
   parseApplicationEligibleEvent,
   PhotoUpdatedPayloadV1,
+  signScopedDownloadToken,
+  verifyScopedDownloadToken,
 } from '@pariksha/contracts';
 import { createServiceClock } from '@pariksha/clock';
 import { ServiceTelemetry, correlationMiddleware } from '@pariksha/tracing';
@@ -22,6 +24,7 @@ import {
   enqueueOutbox,
   processInboxIdempotently,
   requireAuth,
+  requireInternalAuth,
   requireRole,
   requireTestControls,
   type SqlExecutor,
@@ -340,7 +343,7 @@ app.get('/api/allocation/overview', requireAuth, requireRole('CONTROLLER', 'HELP
   const allocs = await db.query<ActiveAllocationRow>(`SELECT * FROM active_allocations ORDER BY candidate_id ASC`);
   const exceptions = await db.query(`SELECT * FROM allocation_exceptions ORDER BY candidate_id ASC`);
   const runs = await db.query(`SELECT * FROM allocation_runs ORDER BY created_at DESC LIMIT 10`);
-  const snapshots = await db.query(`SELECT snapshot_id, exam_id, frozen_at, candidate_count, seat_count, input_digest FROM allocation_snapshots ORDER BY frozen_at DESC LIMIT 10`);
+  const snapshots = await db.query(`SELECT snapshot_id, exam_id, frozen_at, candidate_count, seat_count, input_digest FROM allocation_snapshots ORDER BY created_seq DESC LIMIT 10`);
   const cardStats = await db.query<{ status: string; c: string }>(
     `SELECT status, COUNT(*)::text AS c FROM admit_cards GROUP BY status`
   );
@@ -430,7 +433,7 @@ app.post('/api/allocation/run', requireAuth, requireRole('CONTROLLER', 'SYSTEM')
     snapRow = r.rows[0] || null;
   } else {
     const r = await db.query<{ snapshot_id: string; inputs_json: { candidates: AllocCandidateInput[]; seats: AllocSeatInput[] } }>(
-      `SELECT snapshot_id, inputs_json FROM allocation_snapshots ORDER BY frozen_at DESC LIMIT 1`
+      `SELECT snapshot_id, inputs_json FROM allocation_snapshots ORDER BY created_seq DESC LIMIT 1`
     );
     snapRow = r.rows[0] || null;
   }
@@ -810,7 +813,7 @@ app.post('/api/allocation/cards/authorise', requireAuth, requireRole('CONTROLLER
 });
 
 // Internal worker commit endpoint for cards-worker (atomic version fence)
-app.post('/internal/cards/commit', async (req, res) => {
+app.post('/internal/cards/commit', requireInternalAuth, async (req, res) => {
   await clock.sync?.();
   const { jobId, candidateId, assignmentVersion, photoVersion, pdfObjectKey, pdfSha256 } = req.body as {
     jobId: string;
@@ -894,6 +897,18 @@ app.post('/internal/cards/commit', async (req, res) => {
   res.json(out);
 });
 
+function enrichAllocation(alloc?: ActiveAllocationRow | null) {
+  if (!alloc) return null;
+  const shiftMeta = SHIFTS.find((s) => s.shiftId === alloc.shift_id);
+  return {
+    ...alloc,
+    shift_name: shiftMeta?.name || alloc.shift_id,
+    exam_date: shiftMeta?.examDate || null,
+    start_time_ist: shiftMeta?.startTimeIst || null,
+    end_time_ist: shiftMeta?.endTimeIst || null,
+  };
+}
+
 // Candidate / Helpdesk / Controller card & seat status
 app.get('/api/cards/:candidateId', requireAuth, requireRole('CANDIDATE', 'CONTROLLER', 'HELPDESK', 'SYSTEM'), async (req, res) => {
   const candidateId = req.params.candidateId;
@@ -922,10 +937,11 @@ app.get('/api/cards/:candidateId', requireAuth, requireRole('CANDIDATE', 'CONTRO
   ).rows[0];
 
   if (currentCard) {
+    const canDownload = req.session!.role !== 'HELPDESK';
     res.json({
       status: 'READY',
       message: 'Your admit card is ready for download.',
-      allocation: alloc || null,
+      allocation: enrichAllocation(alloc),
       card: {
         cardId: currentCard.card_id,
         issuanceVersion: currentCard.issuance_version,
@@ -934,6 +950,7 @@ app.get('/api/cards/:candidateId', requireAuth, requireRole('CANDIDATE', 'CONTRO
         qrToken: currentCard.qr_token,
         issuedAt: currentCard.issued_at,
         downloadReady: true,
+        downloadToken: canDownload ? signScopedDownloadToken(String(candidateId), 'CARD_PDF', 120) : undefined,
       },
     });
     return;
@@ -943,7 +960,7 @@ app.get('/api/cards/:candidateId', requireAuth, requireRole('CANDIDATE', 'CONTRO
     res.json({
       status: 'PREPARING',
       message: 'Your admit card is being prepared.',
-      allocation: alloc || null,
+      allocation: enrichAllocation(alloc),
       card: {
         cardId: latestCard.card_id,
         issuanceVersion: latestCard.issuance_version,
@@ -969,21 +986,35 @@ app.get('/api/cards/:candidateId', requireAuth, requireRole('CANDIDATE', 'CONTRO
   res.json({
     status: alloc ? 'ALLOCATED_PENDING_AUTHORISATION' : 'NOT_ALLOCATED',
     message: alloc ? 'Seat allotted; waiting for card issuance authorisation.' : 'Seat allocation not yet run.',
-    allocation: alloc || null,
+    allocation: enrichAllocation(alloc),
     card: null,
   });
 });
 
-app.get(
-  '/api/cards/:candidateId/download',
-  requireAuth,
-  requireRole('CANDIDATE', 'CONTROLLER', 'SYSTEM'),
-  async (req, res) => {
-    const candidateId = req.params.candidateId;
+app.get('/api/cards/:candidateId/download', async (req, res) => {
+  const candidateId = String(req.params.candidateId);
+  const dlToken = typeof req.query.dl === 'string' ? req.query.dl : null;
+  if (dlToken) {
+    if (!verifyScopedDownloadToken(dlToken, candidateId, 'CARD_PDF')) {
+      res.status(401).json(formatError('INVALID_DOWNLOAD_TOKEN', 'Scoped download link is invalid or expired.', req.correlationId));
+      return;
+    }
+  } else {
+    // Fall back to standard Authorization: Bearer verification
+    let authPassed = false;
+    requireAuth(req, res, () => {
+      authPassed = true;
+    });
+    if (!authPassed) return;
+    if (!['CANDIDATE', 'CONTROLLER', 'SYSTEM'].includes(req.session!.role)) {
+      res.status(403).json(formatError('FORBIDDEN', `Role ${req.session!.role} cannot download admit cards.`, req.correlationId));
+      return;
+    }
     if (req.session!.role === 'CANDIDATE' && req.session!.candidateId !== candidateId) {
       res.status(403).json(formatError('FORBIDDEN', 'Cannot download another candidate admit card', req.correlationId));
       return;
     }
+  }
 
     const currentCard = (
       await db.query<AdmitCardRow>(

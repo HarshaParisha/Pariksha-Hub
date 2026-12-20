@@ -1,5 +1,5 @@
 {
-  "measuredAt": "2026-12-18T13:45:38.587Z",
+  "measuredAt": "2026-12-18T14:42:39.393Z",
   "hardware": {
     "platform": "win32",
     "arch": "x64",
@@ -13,26 +13,26 @@
     {
       "phase": "COLD_CACHE",
       "concurrency": 16,
-      "durationSeconds": 4.12,
-      "totalRequests": 630,
-      "successCount": 630,
+      "durationSeconds": 4.01,
+      "totalRequests": 1428,
+      "successCount": 1428,
       "errorCount": 0,
-      "rps": 153,
-      "p50Ms": 83.8,
-      "p95Ms": 211.55,
-      "p99Ms": 438.84
+      "rps": 356.4,
+      "p50Ms": 41.17,
+      "p95Ms": 82.19,
+      "p99Ms": 136.77
     },
     {
       "phase": "WARM_CACHE",
       "concurrency": 32,
-      "durationSeconds": 6.08,
-      "totalRequests": 1259,
-      "successCount": 1259,
+      "durationSeconds": 6.02,
+      "totalRequests": 2691,
+      "successCount": 2691,
       "errorCount": 0,
-      "rps": 207.1,
-      "p50Ms": 151.85,
-      "p95Ms": 181.25,
-      "p99Ms": 285.94
+      "rps": 447.1,
+      "p50Ms": 67.61,
+      "p95Ms": 94.82,
+      "p99Ms": 294.2
     }
   ],
   "bottleneckNote": "Single-node results-reader HTTP process and local-infra HTTP cache roundtrip dominate tail latency at higher concurrency; scaling results-reader replicas behind a load balancer with local Redis reduces this directly."

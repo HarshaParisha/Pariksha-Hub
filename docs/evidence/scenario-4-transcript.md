@@ -5,13 +5,13 @@
 - **Seed**: 4004
 - **Injected Fault**: SIGKILL cards-worker mid-batch, then restart
 - **Correlation IDs**: corr-s4-kill
-- **Duration**: 9841 ms
+- **Duration**: 7227 ms
 
 ### Timeline
-- `2026-12-18T13:44:38.045Z` **setup_start** — `"Creating 8 eligible candidates"`
-- `2026-12-18T13:44:41.394Z` **worker_killed** — `{"worker":"cards-worker","pid":27808,"midCardStats":{"ISSUED":3,"QUEUED":5}}`
-- `2026-12-18T13:44:47.788Z` **worker_restarted** — `{"worker":"cards-worker"}`
-- `2026-12-18T13:44:47.814Z` **recovery_verified** — `{"issuedCount":8}`
+- `2026-12-18T14:41:48.236Z` **setup_start** — `"Creating 8 eligible candidates"`
+- `2026-12-18T14:41:51.067Z` **worker_killed** — `{"worker":"cards-worker","pid":13368,"midCardStats":{"ISSUED":2,"QUEUED":6}}`
+- `2026-12-18T14:41:55.225Z` **worker_restarted** — `{"worker":"cards-worker"}`
+- `2026-12-18T14:41:55.419Z` **recovery_verified** — `{"issuedCount":8}`
 
 ### Gate Assertions
 - [x] `full_eligible_cardinality`: current=8, unique=8
@@ -19,8 +19,8 @@
 ## Scenario 11: `scoring-worker` killed mid-rescoring (`SIGKILL`) and restarted
 - **Verdict**: PASS
 - **Seed**: 1111
-- **Duration**: 8204 ms
-- `2026-12-18T13:44:53.572Z` **scoring_worker_killed** — `{"pid":42612,"midRescoreRun":{"run_id":"RESCORE-PAPER-S1-K2-C3CC91","paper_id":"PAPER-S1","key_version":2,"total_jobs":24,"completed_jobs":6,"status":"RUNNING","created_at":"2026-12-18T13:44:52.330Z","completed_at":null}}`
-- `2026-12-18T13:44:57.791Z` **scoring_worker_restarted** 
+- **Duration**: 7472 ms
+- `2026-12-18T14:42:00.763Z` **scoring_worker_killed** — `{"pid":26016,"midRescoreRun":{"run_id":"RESCORE-PAPER-S1-K2-BB7C36","paper_id":"PAPER-S1","key_version":2,"total_jobs":24,"completed_jobs":6,"status":"RUNNING","created_at":"2026-12-18T14:41:59.701Z","completed_at":null}}`
+- `2026-12-18T14:42:04.124Z` **scoring_worker_restarted** 
 - [x] `killed_mid_rescoring`: midCompleted=6/24
-- [x] `rescore_run_completed`: {"run_id":"RESCORE-PAPER-S1-K2-C3CC91","paper_id":"PAPER-S1","key_version":2,"total_jobs":24,"completed_jobs":24,"status":"COMPLETED","created_at":"2026-12-18T13:44:52.330Z","completed_at":"2026-12-18T13:44:58.048Z"}
+- [x] `rescore_run_completed`: {"run_id":"RESCORE-PAPER-S1-K2-BB7C36","paper_id":"PAPER-S1","key_version":2,"total_jobs":24,"completed_jobs":24,"status":"COMPLETED","created_at":"2026-12-18T14:41:59.701Z","completed_at":"2026-12-18T14:42:04.447Z"}

@@ -9,11 +9,13 @@ import {
   RevisionPublishedPayloadV1,
   formatError,
 } from '@pariksha/contracts';
+import { formatIst } from '@pariksha/clock';
 import { ServiceTelemetry, correlationMiddleware } from '@pariksha/tracing';
 import {
   createBrokerClient,
   createCacheClient,
   createServiceDb,
+  getInternalServiceSecret,
   processInboxIdempotently,
   requireAuth,
   requireRole,
@@ -51,8 +53,8 @@ async function applyRevisionProjectionTx(tx: SqlExecutor, p: PublishedPayload) {
   await tx.query(
     `INSERT INTO published_revisions (
       revision_number, revision_id, exam_id, published_at, reason,
-      key_versions_json, statistics_json, overall_mean, overall_std_dev, merit_digest
-    ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10)
+      key_versions_json, statistics_json, overall_mean, overall_std_dev, merit_digest, is_demo_seed
+    ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10,$11)
     ON CONFLICT (revision_number) DO NOTHING`,
     [
       p.revisionNumber,
@@ -65,6 +67,7 @@ async function applyRevisionProjectionTx(tx: SqlExecutor, p: PublishedPayload) {
       p.overallMean,
       p.overallStdDev,
       digest,
+      Boolean(p.isDemoSeed),
     ]
   );
 
@@ -100,16 +103,19 @@ async function applyRevisionProjectionTx(tx: SqlExecutor, p: PublishedPayload) {
   }
 
   await tx.query(
-    `INSERT INTO publication_pointer (exam_id, current_revision_number, revision_id, published_at, reason, merit_digest)
-     VALUES ($1,$2,$3,$4,$5,$6)
+    `INSERT INTO publication_pointer (exam_id, current_revision_number, revision_id, published_at, reason, merit_digest, is_demo_seed)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)
      ON CONFLICT (exam_id) DO UPDATE SET
        current_revision_number = GREATEST(publication_pointer.current_revision_number, EXCLUDED.current_revision_number),
        revision_id = CASE WHEN EXCLUDED.current_revision_number >= publication_pointer.current_revision_number THEN EXCLUDED.revision_id ELSE publication_pointer.revision_id END,
        published_at = CASE WHEN EXCLUDED.current_revision_number >= publication_pointer.current_revision_number THEN EXCLUDED.published_at ELSE publication_pointer.published_at END,
        reason = CASE WHEN EXCLUDED.current_revision_number >= publication_pointer.current_revision_number THEN EXCLUDED.reason ELSE publication_pointer.reason END,
-       merit_digest = CASE WHEN EXCLUDED.current_revision_number >= publication_pointer.current_revision_number THEN EXCLUDED.merit_digest ELSE publication_pointer.merit_digest END`,
-    [p.examId, p.revisionNumber, p.revisionId, p.publishedAt, p.reason, digest]
+       merit_digest = CASE WHEN EXCLUDED.current_revision_number >= publication_pointer.current_revision_number THEN EXCLUDED.merit_digest ELSE publication_pointer.merit_digest END,
+       is_demo_seed = CASE WHEN EXCLUDED.current_revision_number >= publication_pointer.current_revision_number THEN EXCLUDED.is_demo_seed ELSE publication_pointer.is_demo_seed END`,
+    [p.examId, p.revisionNumber, p.revisionId, p.publishedAt, p.reason, digest, Boolean(p.isDemoSeed)]
   );
+
+  await tx.query(`DELETE FROM publication_schedule WHERE exam_id = $1`, [p.examId]);
 
   return digest;
 }
@@ -124,6 +130,30 @@ await broker.consume(
         await applyRevisionProjectionTx(tx, { ...parsed, meritDigest: digestFromMsg });
       });
       await cache.delByPrefix('res:');
+      return;
+    }
+
+    if (msg.envelope.eventType === 'PublicationScheduleUpdated') {
+      const p = msg.envelope.payload as {
+        examId: string;
+        scheduledReleaseAt: string | null;
+        label?: string;
+        isDemoSeed?: boolean;
+        updatedAt: string;
+      };
+      await processInboxIdempotently(db, telemetry, msg.envelope, null, async (tx) => {
+        await tx.query(
+          `INSERT INTO publication_schedule (exam_id, scheduled_release_at, label, is_demo_seed, updated_at)
+           VALUES ($1,$2,$3,$4,$5)
+           ON CONFLICT (exam_id) DO UPDATE SET
+             scheduled_release_at = EXCLUDED.scheduled_release_at,
+             label = EXCLUDED.label,
+             is_demo_seed = EXCLUDED.is_demo_seed,
+             updated_at = EXCLUDED.updated_at`,
+          [p.examId || DEFAULT_EXAM_ID, p.scheduledReleaseAt, p.label || '', Boolean(p.isDemoSeed), p.updatedAt]
+        );
+      });
+      await cache.del('res:status').catch(() => undefined);
     }
   },
   { prefetch: 1, consumerId: 'results-reader-projection' }
@@ -153,15 +183,30 @@ app.get('/api/results/status', async (_req, res) => {
       published_at: string;
       reason: string;
       merit_digest: string;
+      is_demo_seed: boolean;
     }>(`SELECT * FROM publication_pointer WHERE exam_id = $1`, [DEFAULT_EXAM_ID])
   ).rows[0];
 
+  const sched = (
+    await db.query<{
+      scheduled_release_at: string | null;
+      label: string;
+      is_demo_seed: boolean;
+    }>(`SELECT scheduled_release_at, label, is_demo_seed FROM publication_schedule WHERE exam_id = $1`, [
+      DEFAULT_EXAM_ID,
+    ])
+  ).rows[0];
+
   if (!ptr) {
+    const schedIso = sched?.scheduled_release_at || process.env.DEFAULT_SCHEDULED_RELEASE_AT || null;
     res.json({
       published: false,
       status: 'AWAITING_PUBLICATION',
       message: 'Results are not yet published. Publication is gated on full verification and final keys.',
-      scheduledReleaseIst: '20 Dec 2026, 05:00 PM IST',
+      scheduledReleaseAt: schedIso,
+      scheduledReleaseIst: schedIso ? formatIst(schedIso) : null,
+      scheduleLabel: sched?.label || null,
+      isDemoSeed: Boolean(sched?.is_demo_seed),
     });
     return;
   }
@@ -176,7 +221,10 @@ app.get('/api/results/status', async (_req, res) => {
     currentRevisionNumber: ptr.current_revision_number,
     revisionId: ptr.revision_id,
     publishedAt: ptr.published_at,
+    scheduledReleaseAt: sched?.scheduled_release_at || null,
+    scheduledReleaseIst: sched?.scheduled_release_at ? formatIst(sched.scheduled_release_at) : null,
     reason: ptr.reason,
+    isDemoSeed: Boolean(ptr.is_demo_seed || rev?.is_demo_seed),
     meritDigest: ptr.merit_digest,
     statisticsByShift: rev?.statistics_json || {},
     overallMean: rev?.overall_mean || 0,
@@ -258,8 +306,14 @@ app.get(
 
     const current = historyRows[0];
     const revMeta = (
-      await db.query<{ published_at: string; reason: string; statistics_json: unknown; key_versions_json: unknown }>(
-        `SELECT published_at, reason, statistics_json, key_versions_json FROM published_revisions WHERE revision_number = $1`,
+      await db.query<{
+        published_at: string;
+        reason: string;
+        is_demo_seed: boolean;
+        statistics_json: unknown;
+        key_versions_json: unknown;
+      }>(
+        `SELECT published_at, reason, is_demo_seed, statistics_json, key_versions_json FROM published_revisions WHERE revision_number = $1`,
         [current.revision_number]
       )
     ).rows[0];
@@ -268,6 +322,7 @@ app.get(
       revisionNumber: current.revision_number,
       publishedAt: revMeta?.published_at,
       revisionReason: revMeta?.reason,
+      isDemoSeed: Boolean(revMeta?.is_demo_seed),
       candidateId: current.candidate_id,
       fullName: current.full_name,
       shiftId: current.shift_id,
@@ -354,7 +409,10 @@ app.post('/internal/test/wipe-projection', requireTestControls, async (_req, res
 
 app.post('/api/results/replay', requireAuth, requireRole('PUBLISHER', 'CONTROLLER', 'SYSTEM'), async (req, res) => {
   const histRes = await fetch(`${SCORING_URL}/internal/publication/history`, {
-    headers: { 'x-correlation-id': req.correlationId },
+    headers: {
+      'x-correlation-id': req.correlationId,
+      'x-internal-service-key': getInternalServiceSecret(),
+    },
   });
   if (!histRes.ok) {
     res.status(503).json(formatError('HISTORY_UNAVAILABLE', 'Could not fetch publication history', req.correlationId));
@@ -367,6 +425,7 @@ app.post('/api/results/replay', requireAuth, requireRole('PUBLISHER', 'CONTROLLE
       exam_id: string;
       published_at: string;
       reason: string;
+      is_demo_seed?: boolean;
       key_versions_json: Record<string, number>;
       stats_json: Record<string, { shiftId: string; count: number; mean: number; stdDev: number }>;
       overall_mean: number;
@@ -385,6 +444,7 @@ app.post('/api/results/replay', requireAuth, requireRole('PUBLISHER', 'CONTROLLE
         examId: r.exam_id,
         publishedAt: r.published_at,
         reason: r.reason,
+        isDemoSeed: Boolean(r.is_demo_seed),
         keyVersionsByShift: r.key_versions_json,
         statisticsByShift: r.stats_json,
         overallMean: r.overall_mean,
@@ -407,6 +467,7 @@ app.post('/internal/test/reset', requireTestControls, async (_req, res) => {
     await tx.query(`DELETE FROM candidate_results`);
     await tx.query(`DELETE FROM published_revisions`);
     await tx.query(`DELETE FROM publication_pointer`);
+    await tx.query(`DELETE FROM publication_schedule`);
     await tx.query(`DELETE FROM outbox_events`);
     await tx.query(`DELETE FROM inbox_events`);
     await tx.query(`DELETE FROM aggregate_versions`);

@@ -2,11 +2,13 @@ FROM node:22-slim
 WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@10.15.0 --activate
 COPY package.json pnpm-workspace.yaml tsconfig.base.json ./
+COPY pnpm-lock.yaml ./
 COPY packages ./packages
 COPY services ./services
 COPY workers ./workers
 COPY apps ./apps
-RUN pnpm install --frozen-lockfile || pnpm install
-ARG TARGET_DIR
+COPY scripts ./scripts
+RUN pnpm install --frozen-lockfile
+ARG TARGET_DIR=.
 WORKDIR /app/${TARGET_DIR}
 CMD ["pnpm", "start"]

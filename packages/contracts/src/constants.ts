@@ -7,6 +7,39 @@ export const EXAM_FEE_PAISE = 50000; // ₹500
 export const OBJECTION_FEE_PAISE = 10000; // ₹100
 export const CURRENCY = 'INR';
 
+// Single authoritative fictional exam schedule & eligibility rules (demo assumptions)
+export const DEFAULT_DEMO_CLOCK_ISO = '2027-01-12T10:30:00+05:30';
+
+export const EXAM_SCHEDULE = {
+  examId: DEFAULT_EXAM_ID,
+  title: EXAM_TITLE,
+  boardName: BOARD_NAME,
+  shortDescription:
+    'Combined written recruitment examination for around 3,200 Group B and Group C posts across 30 districts of Saptagiri.',
+  examModeDescription:
+    'Offline written examination conducted on paper OMR answer sheets across three shifts over two days.',
+  vacanciesApprox: '3,200 posts across 40 recruiting departments (fictional demo scale)',
+  feeDisplay: '₹500',
+  feePaise: EXAM_FEE_PAISE,
+  waiverSummary:
+    'Full ₹500 fee waiver is available for eligible applicants with a board-approved fee waiver.',
+  eligibilityRules: {
+    minimumAgeYears: 18,
+    maximumAgeYears: 38,
+    ageReferenceDate: '2027-01-01',
+    qualification:
+      'Bachelor degree in any discipline from a recognised university (fictional demo eligibility rule).',
+    waiverEligibility:
+      'Full ₹500 fee exemption applies to candidates holding an approved board fee waiver for SC, ST, PwBD, or economically weaker categories (fictional demo rule).',
+  },
+  registrationOpensAt: '2027-01-05T10:00:00+05:30',
+  registrationClosesAt: '2027-01-25T23:59:00+05:30',
+  feeDeadlineAt: '2027-01-27T23:59:00+05:30',
+  examWindowSummary: '13 Feb 2027 and 14 Feb 2027 (3 written OMR shifts)',
+  admitCardReleaseNote: 'To be announced (issued after Examination Controller runs centre allocation)',
+  resultReleaseNote: 'To be announced (published only after final answer key and shift normalisation are complete)',
+} as const;
+
 export const QUESTIONS_PER_PAPER = 150;
 export const MARKS_CORRECT_UNITS = 4; // +1.00 mark in quarter-mark units
 export const MARKS_WRONG_UNITS = -1; // -0.25 mark in quarter-mark units
@@ -34,7 +67,7 @@ export const SHIFTS = [
   {
     shiftId: 'SHIFT-1',
     name: 'Day 1 · Morning Shift',
-    examDate: '2026-12-19',
+    examDate: '2027-02-13',
     startTimeIst: '09:30 IST',
     endTimeIst: '12:00 IST',
     paperId: 'PAPER-S1',
@@ -42,7 +75,7 @@ export const SHIFTS = [
   {
     shiftId: 'SHIFT-2',
     name: 'Day 1 · Afternoon Shift',
-    examDate: '2026-12-19',
+    examDate: '2027-02-13',
     startTimeIst: '14:30 IST',
     endTimeIst: '17:00 IST',
     paperId: 'PAPER-S2',
@@ -50,7 +83,7 @@ export const SHIFTS = [
   {
     shiftId: 'SHIFT-3',
     name: 'Day 2 · Morning Shift',
-    examDate: '2026-12-20',
+    examDate: '2027-02-14',
     startTimeIst: '09:30 IST',
     endTimeIst: '12:00 IST',
     paperId: 'PAPER-S3',
@@ -136,7 +169,7 @@ export const QUEUE_BINDINGS: Record<string, string[]> = {
   [QUEUES.CARDS_REISSUE_URGENT]: ['cards.reissue.urgent'],
   [QUEUES.SCANS_INTAKE]: ['scans.intake'],
   [QUEUES.SCORING_COMPUTE]: ['scoring.compute'],
-  [QUEUES.RESULTS_PROJECTION]: ['scoring.revision.published'],
+  [QUEUES.RESULTS_PROJECTION]: ['scoring.revision.published', 'scoring.schedule.updated'],
   [QUEUES.NOTIFICATIONS_DISPATCH]: ['notifications.dispatch'],
   [QUEUES.DEPARTMENT_DELIVERY]: ['department.delivery'],
 };

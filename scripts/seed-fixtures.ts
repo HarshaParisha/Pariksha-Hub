@@ -54,15 +54,51 @@ export function buildCandidateAnswers(shiftIndex: number, missIndices: number[] 
     if (missIndices.includes(qNum)) {
       return base === 'A' ? 'B' : 'A';
     }
-    // Slight deterministic variation per candidate
     return qNum % (7 + shiftIndex) === 0 ? null : base;
   });
+}
+
+async function waitForServiceHealth(url: string, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`${url}/health`, { signal: AbortSignal.timeout(1000) });
+      if (r.ok) return;
+    } catch {
+      // Wait for service readiness
+    }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  throw new Error(`Service at ${url} did not become healthy within ${timeoutMs}ms`);
 }
 
 export async function seedFullDemoFixtures() {
   const token = buildSystemToken();
 
-  // 1. Create fictional centres across districts
+  // Wait for all core services to report healthy before seeding (safe for Compose & local)
+  await Promise.all([
+    waitForServiceHealth(ADMISSIONS_URL),
+    waitForServiceHealth(ALLOCATION_URL),
+    waitForServiceHealth(SCORING_URL),
+    waitForServiceHealth(RESULTS_URL),
+    waitForServiceHealth(SIMULATORS_URL),
+  ]);
+
+  // Idempotency check: if demo fixtures are already seeded through Revision 2, exit cleanly
+  const existingStatus = await fetch(`${RESULTS_URL}/api/results/status`)
+    .then((r) => r.json() as Promise<{ published?: boolean; currentRevisionNumber?: number }>)
+    .catch(() => ({ published: false, currentRevisionNumber: 0 }));
+  if (existingStatus.published && (existingStatus.currentRevisionNumber ?? 0) >= 2) {
+    const candCheck = await fetch(`${ADMISSIONS_URL}/api/applications/CAND-1002`, {
+      headers: { authorization: `Bearer ${token}` },
+    }).catch(() => null);
+    if (candCheck && candCheck.ok) {
+      process.stdout.write('Demo fixtures already seeded; skipping idempotently.\n');
+      return;
+    }
+  }
+
+  // 1. Create fictional centres across districts (idempotent upsert)
   await api(
     `${ALLOCATION_URL}/api/allocation/centres`,
     'POST',
@@ -97,7 +133,7 @@ export async function seedFullDemoFixtures() {
     token
   );
 
-  // 2. Create 12 fictional candidates
+  // 2. Create 10 fictional candidates (CAND-1002 starts UNPAID for single-candidate demo walkthrough)
   const candidates = [
     { id: 'CAND-1001', name: 'Aarav Kulkarni', dob: '1999-04-12', p: [0, 1, 2], gf: false, scr: false, pay: 'PAID', t: '2026-11-01T09:00:00+05:30' },
     { id: 'CAND-1002', name: 'Meera Deshmukh', dob: '2000-08-21', p: [0, 1, 2], gf: false, scr: false, pay: 'UNPAID', t: '2026-11-01T09:05:00+05:30' },
@@ -127,11 +163,20 @@ export async function seedFullDemoFixtures() {
       },
       token
     );
-    await api(`${ADMISSIONS_URL}/api/applications/${c.id}/photo`, 'POST', {}, token);
 
-    if (c.pay === 'PAID') {
+    const existingApp = (await api(`${ADMISSIONS_URL}/api/applications/${c.id}`, 'GET', undefined, token)) as {
+      application: { photo_version: number; status: string };
+      payment?: { state: string } | null;
+      waiver?: unknown;
+    };
+
+    if (existingApp.application.photo_version < 1) {
+      await api(`${ADMISSIONS_URL}/api/applications/${c.id}/photo`, 'POST', {}, token);
+    }
+
+    if (c.pay === 'PAID' && existingApp.payment?.state !== 'CAPTURED' && !existingApp.waiver) {
       await api(`${ADMISSIONS_URL}/api/applications/${c.id}/pay`, 'POST', {}, token);
-    } else if (c.pay === 'WAIVER') {
+    } else if (c.pay === 'WAIVER' && !existingApp.waiver && existingApp.payment?.state !== 'CAPTURED') {
       await api(
         `${ADMISSIONS_URL}/api/applications/${c.id}/waiver`,
         'POST',
@@ -149,36 +194,45 @@ export async function seedFullDemoFixtures() {
     return ov.eligibleCount >= 9;
   }, 15_000);
 
-  // 3. Freeze snapshot, run deterministic allocation, authorise card issue
-  await api(`${ALLOCATION_URL}/api/allocation/freeze-snapshot`, 'POST', {}, token);
-  const allocRes = (await api(`${ALLOCATION_URL}/api/allocation/run`, 'POST', {}, token)) as {
+  // 3. Freeze snapshot, run deterministic allocation, authorise card issue (idempotent if already assigned)
+  const preOv = (await api(`${ALLOCATION_URL}/api/allocation/overview`, 'GET', undefined, token)) as {
     assignedCount: number;
   };
-  await api(`${ALLOCATION_URL}/api/allocation/cards/authorise`, 'POST', {}, token);
-
-  await waitUntil(async () => {
-    const ov = (await api(`${ALLOCATION_URL}/api/allocation/overview`, 'GET', undefined, token)) as {
-      cardStats: Record<string, number>;
+  if (preOv.assignedCount === 0) {
+    await api(`${ALLOCATION_URL}/api/allocation/freeze-snapshot`, 'POST', {}, token);
+    const allocRes = (await api(`${ALLOCATION_URL}/api/allocation/run`, 'POST', {}, token)) as {
+      assignedCount: number;
     };
-    return (ov.cardStats.ISSUED || 0) >= allocRes.assignedCount;
-  }, 20_000);
-
-  // 4. Register provisional answer keys for all 3 shifts
-  for (const sh of SHIFTS) {
-    await api(
-      `${SCORING_URL}/api/keys`,
-      'POST',
-      {
-        paperId: sh.paperId,
-        stage: 'FINAL',
-        items: buildKeyItems({}),
-        reason: `Initial final key for ${sh.shiftId}`,
-      },
-      token
-    );
+    await api(`${ALLOCATION_URL}/api/allocation/cards/authorise`, 'POST', {}, token);
+    await waitUntil(async () => {
+      const ov = (await api(`${ALLOCATION_URL}/api/allocation/overview`, 'GET', undefined, token)) as {
+        cardStats: Record<string, number>;
+      };
+      return (ov.cardStats.ISSUED || 0) >= allocRes.assignedCount;
+    }, 20_000);
   }
 
-  // 5. Upload simulated OMR batch for allocated candidates across shifts
+  // 4. Register initial final keys if not already present
+  const existingKeys = (await api(`${SCORING_URL}/api/keys`, 'GET', undefined, token)) as {
+    keys: Array<{ paper_id: string }>;
+  };
+  if (existingKeys.keys.length === 0) {
+    for (const sh of SHIFTS) {
+      await api(
+        `${SCORING_URL}/api/keys`,
+        'POST',
+        {
+          paperId: sh.paperId,
+          stage: 'FINAL',
+          items: buildKeyItems({}),
+          reason: `Demo fixture initial key for ${sh.shiftId}`,
+        },
+        token
+      );
+    }
+  }
+
+  // 5. Upload simulated OMR batch for allocated candidates across shifts (idempotent batch ID)
   const ov = (await api(`${ALLOCATION_URL}/api/allocation/overview`, 'GET', undefined, token)) as {
     assignments: Array<{ candidate_id: string; shift_id: string }>;
   };
@@ -192,10 +246,9 @@ export async function seedFullDemoFixtures() {
       a.candidate_id === 'CAND-1001' ? [5, 12] : [idx + 2, idx + 4],
       a.candidate_id === 'CAND-1001' ? [18] : []
     );
-    // Make CAND-1001 mark 'B' on Q5 so Revision 2 (changing Q5 from A -> B, dropping Q12) visibly improves CAND-1001's mark!
     if (a.candidate_id === 'CAND-1001') {
       answers[4] = 'B'; // Q5
-      answers[11] = 'A'; // Q12 (key has D)
+      answers[11] = 'A'; // Q12
     }
 
     const gen = (await api(`${SIMULATORS_URL}/internal/scans/generate-sheet`, 'POST', {
@@ -219,7 +272,7 @@ export async function seedFullDemoFixtures() {
   const part1 = bundleBuf.subarray(0, Math.floor(bundleBuf.length / 2));
   const part2 = bundleBuf.subarray(Math.floor(bundleBuf.length / 2));
 
-  await api(
+  const batchInit = (await api(
     `${SCORING_URL}/api/scans/batches`,
     'POST',
     {
@@ -235,26 +288,29 @@ export async function seedFullDemoFixtures() {
       })),
     },
     token
-  );
-  await api(
-    `${SCORING_URL}/api/scans/batches/${batchId}/parts/0`,
-    'PUT',
-    {
-      contentBase64: part1.toString('base64'),
-      sha256: crypto.createHash('sha256').update(part1).digest('hex'),
-    },
-    token
-  );
-  await api(
-    `${SCORING_URL}/api/scans/batches/${batchId}/parts/1`,
-    'PUT',
-    {
-      contentBase64: part2.toString('base64'),
-      sha256: crypto.createHash('sha256').update(part2).digest('hex'),
-    },
-    token
-  );
-  await api(`${SCORING_URL}/api/scans/batches/${batchId}/commit`, 'POST', {}, token);
+  )) as { status: string };
+
+  if (batchInit.status !== 'ACCEPTED') {
+    await api(
+      `${SCORING_URL}/api/scans/batches/${batchId}/parts/0`,
+      'PUT',
+      {
+        contentBase64: part1.toString('base64'),
+        sha256: crypto.createHash('sha256').update(part1).digest('hex'),
+      },
+      token
+    );
+    await api(
+      `${SCORING_URL}/api/scans/batches/${batchId}/parts/1`,
+      'PUT',
+      {
+        contentBase64: part2.toString('base64'),
+        sha256: crypto.createHash('sha256').update(part2).digest('hex'),
+      },
+      token
+    );
+    await api(`${SCORING_URL}/api/scans/batches/${batchId}/commit`, 'POST', {}, token);
+  }
 
   await waitUntil(async () => {
     const gate = (await api(`${SCORING_URL}/api/publication/gate`, 'GET', undefined, token)) as {
@@ -264,50 +320,59 @@ export async function seedFullDemoFixtures() {
     return gate.ready && gate.acceptedSheetCount >= ov.assignments.length;
   }, 20_000);
 
-  // Publish Revision 1
-  await api(
-    `${SCORING_URL}/api/publication/release`,
-    'POST',
-    { reason: 'Initial verified publication across all shifts' },
-    token
-  );
+  // Publish Revision 1 (explicitly marked as demo fixture data)
+  const statusNow = (await api(`${RESULTS_URL}/api/results/status`, 'GET')) as {
+    currentRevisionNumber?: number;
+  };
+  if ((statusNow.currentRevisionNumber ?? 0) < 1) {
+    await api(
+      `${SCORING_URL}/api/publication/release`,
+      'POST',
+      { reason: 'Demo fixture initial publication across all shifts', isDemoSeed: true },
+      token
+    );
+    await waitUntil(async () => {
+      const st = (await api(`${RESULTS_URL}/api/results/status`, 'GET')) as { currentRevisionNumber?: number };
+      return st.currentRevisionNumber === 1;
+    }, 10_000);
+  }
 
-  // Wait for projection, then apply a seeded key correction on PAPER-S1 (Q5 -> B, Q12 dropped) and publish Revision 2!
-  await waitUntil(async () => {
-    const st = (await api(`${RESULTS_URL}/api/results/status`, 'GET')) as { currentRevisionNumber?: number };
-    return st.currentRevisionNumber === 1;
-  }, 10_000);
+  // Publish Revision 2 key correction (PAPER-S1: Q5 -> B, Q12 dropped)
+  const statusRev2 = (await api(`${RESULTS_URL}/api/results/status`, 'GET')) as {
+    currentRevisionNumber?: number;
+  };
+  if ((statusRev2.currentRevisionNumber ?? 0) < 2) {
+    await api(
+      `${SCORING_URL}/api/keys`,
+      'POST',
+      {
+        paperId: 'PAPER-S1',
+        stage: 'FINAL',
+        items: buildKeyItems({ 5: { correctChoices: ['B'] }, 12: { dropped: true } }),
+        reason: 'Demo fixture: Expert committee upheld Q5 option B and dropped ambiguous Q12',
+      },
+      token
+    );
 
-  await api(
-    `${SCORING_URL}/api/keys`,
-    'POST',
-    {
-      paperId: 'PAPER-S1',
-      stage: 'FINAL',
-      items: buildKeyItems({ 5: { correctChoices: ['B'] }, 12: { dropped: true } }),
-      reason: 'Expert committee upheld Q5 option B and dropped ambiguous Q12',
-    },
-    token
-  );
+    await waitUntil(async () => {
+      const gate = (await api(`${SCORING_URL}/api/publication/gate`, 'GET', undefined, token)) as {
+        ready: boolean;
+      };
+      return gate.ready;
+    }, 15_000);
 
-  await waitUntil(async () => {
-    const gate = (await api(`${SCORING_URL}/api/publication/gate`, 'GET', undefined, token)) as {
-      ready: boolean;
-    };
-    return gate.ready;
-  }, 15_000);
+    await api(
+      `${SCORING_URL}/api/publication/release`,
+      'POST',
+      { reason: 'Demo fixture Revision 2: Q5 corrected to B and Q12 dropped in Shift 1', isDemoSeed: true },
+      token
+    );
 
-  await api(
-    `${SCORING_URL}/api/publication/release`,
-    'POST',
-    { reason: 'Revision 2: Q5 corrected to B and Q12 dropped in Shift 1' },
-    token
-  );
-
-  await waitUntil(async () => {
-    const st = (await api(`${RESULTS_URL}/api/results/status`, 'GET')) as { currentRevisionNumber?: number };
-    return st.currentRevisionNumber === 2;
-  }, 10_000);
+    await waitUntil(async () => {
+      const st = (await api(`${RESULTS_URL}/api/results/status`, 'GET')) as { currentRevisionNumber?: number };
+      return st.currentRevisionNumber === 2;
+    }, 10_000);
+  }
 }
 
 async function waitUntil(fn: () => Promise<boolean>, timeoutMs: number) {

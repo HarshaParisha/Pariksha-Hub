@@ -10,7 +10,7 @@ import {
   ScoringJobPayloadV1,
 } from '@pariksha/contracts';
 import { ServiceTelemetry } from '@pariksha/tracing';
-import { createBrokerClient, createObjectStoreClient } from '@pariksha/infra';
+import { createBrokerClient, createObjectStoreClient, getInternalServiceSecret } from '@pariksha/infra';
 
 const PORT = Number(process.env.SCORING_WORKER_PORT || 4007);
 const SCORING_URL = process.env.SCORING_URL || 'http://127.0.0.1:4003';
@@ -73,7 +73,9 @@ await broker.consume(
   QUEUES.SCANS_INTAKE,
   async (msg) => {
     const { batchId, hubId } = msg.envelope.payload as { batchId: string; hubId: string };
-    const bundleRes = await fetch(`${SCORING_URL}/internal/scans/batches/${batchId}/bundle`);
+    const bundleRes = await fetch(`${SCORING_URL}/internal/scans/batches/${batchId}/bundle`, {
+      headers: { 'x-internal-service-key': getInternalServiceSecret() },
+    });
     if (!bundleRes.ok) {
       throw new Error(`Failed to fetch batch bundle ${batchId}`);
     }
@@ -94,7 +96,11 @@ await broker.consume(
     if (assembled.length !== batch.declared_size || actualSha !== batch.declared_sha256) {
       await fetch(`${SCORING_URL}/internal/scans/batches/${batchId}/intake-result`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-correlation-id': msg.envelope.correlationId },
+        headers: {
+          'content-type': 'application/json',
+          'x-correlation-id': msg.envelope.correlationId,
+          'x-internal-service-key': getInternalServiceSecret(),
+        },
         body: JSON.stringify({
           status: 'QUARANTINED',
           quarantineReason: `Assembled batch size/digest mismatch (expected ${batch.declared_size}/${batch.declared_sha256}, got ${assembled.length}/${actualSha})`,
@@ -164,7 +170,11 @@ await broker.consume(
 
     await fetch(`${SCORING_URL}/internal/scans/batches/${batchId}/intake-result`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-correlation-id': msg.envelope.correlationId },
+      headers: {
+        'content-type': 'application/json',
+        'x-correlation-id': msg.envelope.correlationId,
+        'x-internal-service-key': getInternalServiceSecret(),
+      },
       body: JSON.stringify({
         status: 'ACCEPTED',
         assembledObjectKey: assembledKey,
@@ -192,7 +202,8 @@ await broker.consume(
     }
 
     const dataRes = await fetch(
-      `${SCORING_URL}/internal/scoring/job-data?logicalSheetId=${encodeURIComponent(job.logicalSheetId)}&paperId=${encodeURIComponent(job.paperId)}&keyVersion=${job.keyVersion}`
+      `${SCORING_URL}/internal/scoring/job-data?logicalSheetId=${encodeURIComponent(job.logicalSheetId)}&paperId=${encodeURIComponent(job.paperId)}&keyVersion=${job.keyVersion}`,
+      { headers: { 'x-internal-service-key': getInternalServiceSecret() } }
     );
     if (!dataRes.ok) {
       throw new Error(`Job data fetch failed (${dataRes.status})`);
@@ -205,7 +216,11 @@ await broker.consume(
     const computed = scoreAnswers(sheet.answers_json, keyItems);
     const commitRes = await fetch(`${SCORING_URL}/internal/scoring/commit`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-correlation-id': msg.envelope.correlationId },
+      headers: {
+        'content-type': 'application/json',
+        'x-correlation-id': msg.envelope.correlationId,
+        'x-internal-service-key': getInternalServiceSecret(),
+      },
       body: JSON.stringify({
         jobId: job.jobId,
         runId,

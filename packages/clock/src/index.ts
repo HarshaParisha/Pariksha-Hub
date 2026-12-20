@@ -6,14 +6,18 @@ export interface Clock {
 }
 
 export class SystemClock implements Clock {
+  private readonly offsetMs: number;
+  constructor(baseIso?: string) {
+    this.offsetMs = baseIso ? new Date(baseIso).getTime() - Date.now() : 0;
+  }
   now(): Date {
-    return new Date();
+    return new Date(Date.now() + this.offsetMs);
   }
   nowIso(): string {
-    return new Date().toISOString();
+    return this.now().toISOString();
   }
   epochMs(): number {
-    return Date.now();
+    return Date.now() + this.offsetMs;
   }
 }
 
@@ -84,7 +88,7 @@ export function createServiceClock(): Clock {
   if (process.env.ENABLE_TEST_CONTROLS === 'true' && process.env.LOCAL_INFRA_URL) {
     return new ControlledClusterClock(process.env.LOCAL_INFRA_URL);
   }
-  return new SystemClock();
+  return new SystemClock(process.env.DEFAULT_DEMO_CLOCK_ISO || '2027-01-12T10:30:00+05:30');
 }
 
 export function formatIst(date: Date | string): string {

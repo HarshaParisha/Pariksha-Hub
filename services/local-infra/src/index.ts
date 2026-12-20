@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import express from 'express';
 import cors from 'cors';
-import { QUEUE_BINDINGS, type EventEnvelope } from '@pariksha/contracts';
+import { DEFAULT_DEMO_CLOCK_ISO, QUEUE_BINDINGS, type EventEnvelope } from '@pariksha/contracts';
 
 const PORT = Number(process.env.LOCAL_INFRA_PORT || 4090);
 const DATA_DIR = path.resolve(process.env.LOCAL_DATA_DIR || '.local-data');
@@ -106,8 +106,12 @@ setInterval(() => {
 // In-memory cache with TTL
 const cacheMap = new Map<string, { value: string; expiresAtMs: number }>();
 
-// Controlled clock state
-let clockOffsetMs = 0;
+// Controlled clock state: default to reproducible open-window local demo date while advancing in real time
+function getDefaultOffsetMs(): number {
+  const iso = process.env.DEFAULT_DEMO_CLOCK_ISO || DEFAULT_DEMO_CLOCK_ISO;
+  return new Date(iso).getTime() - Date.now();
+}
+let clockOffsetMs = getDefaultOffsetMs();
 let fixedClockIso: string | null = null;
 
 const app = express();
@@ -183,7 +187,7 @@ app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: 'local-infra' });
 });
 
-// Controlled test clock endpoints
+// Controlled test clock endpoints (only active when ENABLE_TEST_CONTROLS=true)
 app.get('/internal/clock', (_req, res) => {
   const effectiveMs = fixedClockIso ? new Date(fixedClockIso).getTime() : Date.now() + clockOffsetMs;
   res.json({
@@ -194,6 +198,10 @@ app.get('/internal/clock', (_req, res) => {
 });
 
 app.post('/internal/clock/advance', (req, res) => {
+  if (process.env.ENABLE_TEST_CONTROLS !== 'true') {
+    res.status(404).json({ error: 'Not available' });
+    return;
+  }
   const ms = Number(req.body?.ms || 0);
   if (fixedClockIso) {
     fixedClockIso = new Date(new Date(fixedClockIso).getTime() + ms).toISOString();
@@ -205,8 +213,15 @@ app.post('/internal/clock/advance', (req, res) => {
 });
 
 app.post('/internal/clock/set', (req, res) => {
+  if (process.env.ENABLE_TEST_CONTROLS !== 'true') {
+    res.status(404).json({ error: 'Not available' });
+    return;
+  }
   if (req.body?.reset) {
-    clockOffsetMs = 0;
+    clockOffsetMs = getDefaultOffsetMs();
+    fixedClockIso = null;
+  } else if (typeof req.body?.demoBaseIso === 'string') {
+    clockOffsetMs = new Date(req.body.demoBaseIso).getTime() - Date.now();
     fixedClockIso = null;
   } else if (typeof req.body?.fixedIso === 'string') {
     fixedClockIso = req.body.fixedIso;

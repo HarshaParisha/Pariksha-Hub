@@ -1,9 +1,14 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import {
   CURRENCY,
   QUESTIONS_PER_PAPER,
+  SHIFTS,
+  signAuthToken,
   signHmacPayload,
   verifyHmacPayload,
   formatError,
@@ -12,11 +17,15 @@ import { createServiceClock } from '@pariksha/clock';
 import { ServiceTelemetry, correlationMiddleware } from '@pariksha/tracing';
 import { requireTestControls } from '@pariksha/infra';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '../../..');
 const PORT = Number(process.env.SIMULATORS_PORT || 4005);
 const WEBHOOK_SECRET = process.env.WEBHOOK_HMAC_SECRET || 'local-dev-webhook-hmac-key-change-me';
 const DEPT_SECRET = process.env.DEPT_HMAC_SECRET || 'local-dev-dept-hmac-key-change-me';
 const ADMISSIONS_URL = process.env.ADMISSIONS_URL || 'http://127.0.0.1:4001';
+const ALLOCATION_URL = process.env.ALLOCATION_URL || 'http://127.0.0.1:4002';
 const SCORING_URL = process.env.SCORING_URL || 'http://127.0.0.1:4003';
+const LOCAL_INFRA_URL = process.env.LOCAL_INFRA_URL || 'http://127.0.0.1:4090';
 
 const clock = createServiceClock();
 const telemetry = new ServiceTelemetry('simulators');
@@ -578,6 +587,162 @@ app.post('/internal/department/recover', requireTestControls, async (req, res) =
     }
   }
   res.json({ ok: pullRes.ok, pulled: (data.updates || []).length, applied });
+});
+
+// Reviewer-only helpers (enabled only when ENABLE_TEST_CONTROLS=true)
+app.get('/internal/demo/evidence', requireTestControls, (_req, res) => {
+  const dir = path.join(REPO_ROOT, 'docs', 'evidence');
+  const files = [
+    'scenario-4-transcript.md',
+    'candidate-score-comparison.md',
+    'scenario-19-prerelease.md',
+    'load-test-report.md',
+  ];
+  const entries = files
+    .map((name) => {
+      const full = path.join(dir, name);
+      if (!fs.existsSync(full)) return null;
+      return { name, content: fs.readFileSync(full, 'utf8') };
+    })
+    .filter(Boolean);
+  res.json({ files: entries });
+});
+
+app.get('/internal/demo/clock', requireTestControls, async (_req, res) => {
+  try {
+    const r = await fetch(`${LOCAL_INFRA_URL}/internal/clock`, { signal: AbortSignal.timeout(1500) });
+    if (!r.ok) {
+      res.json({ controlled: false, nowIso: clock.nowIso() });
+      return;
+    }
+    const data = await r.json();
+    res.json({ controlled: true, ...(data as Record<string, unknown>) });
+  } catch {
+    res.json({ controlled: false, nowIso: clock.nowIso() });
+  }
+});
+
+app.post('/internal/demo/clock', requireTestControls, async (req, res) => {
+  const action = req.body?.action as string | undefined;
+  try {
+    if (action === 'advance') {
+      const ms = Number(req.body?.ms || 30_000);
+      const r = await fetch(`${LOCAL_INFRA_URL}/internal/clock/advance`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ms }),
+      });
+      res.status(r.status).json(await r.json());
+      return;
+    }
+    const r = await fetch(`${LOCAL_INFRA_URL}/internal/clock/set`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(req.body || { reset: true }),
+    });
+    res.status(r.status).json(await r.json());
+  } catch {
+    res.status(503).json(formatError('CLOCK_UNAVAILABLE', 'Local controlled clock endpoint unavailable in this runtime.', req.correlationId));
+  }
+});
+
+app.get('/internal/demo/trace/:correlationId', requireTestControls, async (req, res) => {
+  const correlationId = String(req.params.correlationId);
+  const sysTok = signAuthToken({ userId: 'demo-trace-reader', role: 'SYSTEM' });
+  const headers = { authorization: `Bearer ${sysTok}`, 'x-correlation-id': req.correlationId };
+  const [adm, alloc, scr] = await Promise.all([
+    fetch(`${ADMISSIONS_URL}/api/trace/${encodeURIComponent(correlationId)}`, { headers }).then((r) => r.json()).catch(() => ({ traces: [] })),
+    fetch(`${ALLOCATION_URL}/api/trace/${encodeURIComponent(correlationId)}`, { headers }).then((r) => r.json()).catch(() => ({ traces: [] })),
+    fetch(`${SCORING_URL}/api/trace/${encodeURIComponent(correlationId)}`, { headers }).then((r) => r.json()).catch(() => ({ traces: [] })),
+  ]);
+  res.json({
+    correlationId,
+    services: [adm, alloc, scr],
+  });
+});
+
+app.post('/internal/demo/scan-candidate', requireTestControls, async (req, res) => {
+  const candidateId = String(req.body?.candidateId || '').trim();
+  if (!candidateId) {
+    res.status(400).json(formatError('CANDIDATE_REQUIRED', 'Specify candidateId to generate and ingest a sample OMR sheet.', req.correlationId));
+    return;
+  }
+  const sysTok = signAuthToken({ userId: 'demo-scan-helper', role: 'SYSTEM' });
+  const hubTok = signAuthToken({ userId: 'staff-scanhub-1', role: 'SCAN_HUB', hubId: 'HUB-01' });
+
+  const cardRes = await fetch(`${ALLOCATION_URL}/api/cards/${encodeURIComponent(candidateId)}`, {
+    headers: { authorization: `Bearer ${sysTok}`, 'x-correlation-id': req.correlationId },
+  });
+  const cardData = (await cardRes.json().catch(() => ({}))) as { allocation?: { shift_id: string } | null };
+  if (!cardData.allocation) {
+    res.status(409).json(formatError('NO_ALLOCATION', `Candidate ${candidateId} has no active seat allocation yet. Run Controller allocation first.`, req.correlationId));
+    return;
+  }
+  const shift = SHIFTS.find((s) => s.shiftId === cardData.allocation!.shift_id) || SHIFTS[0];
+  const answers = Array.from({ length: QUESTIONS_PER_PAPER }, (_, i) => {
+    const qNum = i + 1;
+    const base = ['A', 'B', 'C', 'D'][i % 4];
+    if (qNum === 4 || qNum === 9) return base === 'A' ? 'B' : 'A';
+    return qNum % 7 === 0 ? null : base;
+  });
+  const sheetPayload = {
+    format: 'SSRB-OMR-SCAN-V1',
+    extractionMode: 'SIMULATED_OMR_V1',
+    candidateId,
+    shiftId: shift.shiftId,
+    paperId: shift.paperId,
+    unreadable: false,
+    simulatedAnswers: answers,
+    generatedAt: clock.nowIso(),
+  };
+  const sheetB64 = Buffer.from(JSON.stringify(sheetPayload), 'utf8').toString('base64');
+  const bundle = Buffer.from(
+    JSON.stringify([{ candidateId, shiftId: shift.shiftId, paperId: shift.paperId, contentBase64: sheetB64 }]),
+    'utf8'
+  );
+  const sha = crypto.createHash('sha256').update(bundle).digest('hex');
+  const batchId = `BATCH-DEMO-${candidateId}-${Date.now()}`;
+
+  const h = { 'content-type': 'application/json', authorization: `Bearer ${hubTok}`, 'x-correlation-id': req.correlationId };
+  const b1 = await fetch(`${SCORING_URL}/api/scans/batches`, {
+    method: 'POST',
+    headers: h,
+    body: JSON.stringify({
+      batchId,
+      hubId: 'HUB-01',
+      declaredSize: bundle.length,
+      declaredSha256: sha,
+      totalParts: 1,
+      manifest: [{ candidateId, shiftId: shift.shiftId, paperId: shift.paperId }],
+    }),
+  });
+  if (!b1.ok) {
+    res.status(b1.status).json(await b1.json());
+    return;
+  }
+  const b2 = await fetch(`${SCORING_URL}/api/scans/batches/${batchId}/parts/0`, {
+    method: 'PUT',
+    headers: h,
+    body: JSON.stringify({ contentBase64: bundle.toString('base64'), sha256: sha }),
+  });
+  if (!b2.ok) {
+    res.status(b2.status).json(await b2.json());
+    return;
+  }
+  const b3 = await fetch(`${SCORING_URL}/api/scans/batches/${batchId}/commit`, {
+    method: 'POST',
+    headers: h,
+    body: JSON.stringify({}),
+  });
+  res.status(b3.status).json({
+    ok: b3.ok,
+    candidateId,
+    batchId,
+    shiftId: shift.shiftId,
+    paperId: shift.paperId,
+    correlationId: req.correlationId,
+    commit: await b3.json().catch(() => ({})),
+  });
 });
 
 app.listen(PORT, () => {

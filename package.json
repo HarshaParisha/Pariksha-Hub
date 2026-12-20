@@ -7,6 +7,7 @@
   "scripts": {
     "start": "tsx scripts/start-cluster.ts",
     "start:seed": "tsx scripts/seed-fixtures.ts",
+    "demo:scan": "tsx scripts/demo-scan.ts",
     "dev": "tsx scripts/start-cluster.ts",
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",

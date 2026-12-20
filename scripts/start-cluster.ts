@@ -25,7 +25,7 @@ async function main() {
   }
 
   process.stdout.write('\nParikshaHub is running!\n');
-  process.stdout.write('  Web Portal:          http://localhost:5173\n');
+  process.stdout.write(`  Web Portal:          http://localhost:${manager.webPort}\n`);
   process.stdout.write('  Admissions API:      http://127.0.0.1:4001\n');
   process.stdout.write('  Allocation & Cards:  http://127.0.0.1:4002\n');
   process.stdout.write('  Scans & Scoring:     http://127.0.0.1:4003\n');
